@@ -5,6 +5,7 @@ import { fetchAlgorithms, fetchCosts } from '../../store/costSlice';
 import { ClusterConfig } from '../clusters/ClusterConfig';
 import { CostSummary } from './CostSummary';
 import { CostTable } from './CostTable';
+import { PricingIssues } from './PricingIssues';
 
 type TabType = 'clusters' | 'nodes' | 'namespaces' | 'workloads';
 
@@ -43,6 +44,15 @@ export const CostDashboard: React.FC = () => {
     return () => clearInterval(interval);
   }, [dispatch]);
 
+  // A price list still loading (the first GCP catalog read, say) answers on a
+  // later request, so ask again shortly rather than at the next refresh
+  const pricingPending = data?.pricingPending ?? false;
+  useEffect(() => {
+    if (!pricingPending || loading) return;
+    const retry = setTimeout(() => dispatch(fetchCosts()), 10 * 1000);
+    return () => clearTimeout(retry);
+  }, [dispatch, pricingPending, loading]);
+
   // Filter data based on active tab and filter text
   // Supports negative filters with "!" prefix (e.g., "!fargate" hides matches)
   const filteredData = useMemo(() => {
@@ -71,8 +81,10 @@ export const CostDashboard: React.FC = () => {
     };
 
     return {
-      clusters: data.clusters?.filter((c) => matchesFilter([c.name])),
-      nodes: data.nodes?.filter((n) => matchesFilter([n.name, n.cluster, n.instanceType, n.region])),
+      clusters: data.clusters?.filter((c) => matchesFilter([c.name, ...(c.clouds ?? [])])),
+      nodes: data.nodes?.filter((n) =>
+        matchesFilter([n.name, n.cluster, n.instanceType, n.region, n.zone ?? '', n.cloud ?? '', n.capacity ?? '']),
+      ),
       namespaces: data.namespaces?.filter((ns) => matchesFilter([ns.namespace, ns.cluster])),
       workloads: data.workloads?.filter((wl) => matchesFilter([wl.name, wl.namespace, wl.cluster, wl.kind])),
     };
@@ -114,7 +126,7 @@ export const CostDashboard: React.FC = () => {
   // tab's rows are added up. Adding tabs together would multiply the cost.
   const selectedCost = useMemo(() => {
     if (!filteredData) return 0;
-    const items: { totalCost?: number; hourlyCost?: number }[] | undefined = filteredData[activeTab];
+    const items: { totalCost?: number; hourlyCost?: number | null }[] | undefined = filteredData[activeTab];
     return items?.reduce((sum, item) => sum + (item.totalCost ?? item.hourlyCost ?? 0), 0) || 0;
   }, [filteredData, activeTab]);
 
@@ -129,18 +141,33 @@ export const CostDashboard: React.FC = () => {
 
     const dailyCost = (hourly: number) => hourly * 24;
     const monthlyCost = (hourly: number) => hourly * 730;
+    // An unpriced node's cost is unknown, so its cells are left empty, not 0
+    const costCells = (hourly: number | null) =>
+      hourly === null
+        ? ['', '', '']
+        : [hourly.toFixed(4), dailyCost(hourly).toFixed(2), monthlyCost(hourly).toFixed(2)];
 
     switch (activeTab) {
       case 'clusters':
-        headers = ['Cluster', 'Nodes', 'Pods', 'Namespaces', 'Hourly Cost', 'Daily Cost', 'Monthly Cost'];
+        headers = [
+          'Cluster',
+          'Cloud',
+          'Nodes',
+          'Unpriced Nodes',
+          'Pods',
+          'Namespaces',
+          'Hourly Cost',
+          'Daily Cost',
+          'Monthly Cost',
+        ];
         rows = (filteredData.clusters || []).map((c) => [
           c.name,
+          (c.clouds ?? []).join(' '),
           String(c.nodeCount),
+          String(c.unpricedNodeCount),
           String(c.podCount),
           String(c.namespaceCount),
-          c.totalCost.toFixed(4),
-          dailyCost(c.totalCost).toFixed(2),
-          monthlyCost(c.totalCost).toFixed(2),
+          ...costCells(c.totalCost),
         ]);
         break;
       case 'nodes':
@@ -148,25 +175,31 @@ export const CostDashboard: React.FC = () => {
           'Cluster',
           'Node',
           'Type',
+          'Capacity',
+          'Cloud',
           'Region',
+          'Zone',
           'CPU',
           'Memory',
           'Pods',
           'Hourly Cost',
           'Daily Cost',
           'Monthly Cost',
+          'Pricing Issue',
         ];
         rows = (filteredData.nodes || []).map((n) => [
           n.cluster,
           n.name,
           n.instanceType,
+          n.capacity ?? '',
+          n.cloud ?? '',
           n.region,
+          n.zone ?? '',
           n.cpuCapacity,
           n.memCapacity,
           String(n.podCount),
-          n.hourlyCost.toFixed(4),
-          dailyCost(n.hourlyCost).toFixed(2),
-          monthlyCost(n.hourlyCost).toFixed(2),
+          ...costCells(n.hourlyCost),
+          n.pricingIssue ?? '',
         ]);
         break;
       case 'namespaces':
@@ -175,9 +208,7 @@ export const CostDashboard: React.FC = () => {
           ns.cluster,
           ns.namespace,
           String(ns.podCount),
-          ns.totalCost.toFixed(4),
-          dailyCost(ns.totalCost).toFixed(2),
-          monthlyCost(ns.totalCost).toFixed(2),
+          ...costCells(ns.totalCost),
         ]);
         break;
       case 'workloads':
@@ -188,9 +219,7 @@ export const CostDashboard: React.FC = () => {
           wl.name,
           wl.kind,
           String(wl.podCount),
-          wl.totalCost.toFixed(4),
-          dailyCost(wl.totalCost).toFixed(2),
-          monthlyCost(wl.totalCost).toFixed(2),
+          ...costCells(wl.totalCost),
         ]);
         break;
     }
@@ -258,6 +287,8 @@ export const CostDashboard: React.FC = () => {
       {/* Cost Data */}
       {data && data.clusters && data.clusters.length > 0 && (
         <>
+          <PricingIssues issues={data.pricingIssues} />
+
           <CostSummary
             selectedCost={selectedCost}
             totalCost={data.totalCost}
@@ -265,6 +296,7 @@ export const CostDashboard: React.FC = () => {
             totalCount={activeTabCount.total}
             countLabel={activeTabLabel}
             currency={data.currency}
+            unpricedNodes={data.unpricedNodes}
           />
 
           {/* Tabs and Filter */}

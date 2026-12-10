@@ -22,18 +22,22 @@ func main() {
 	configPath := flag.String("config", "", "Path to config file")
 	flag.Parse()
 
-	// Setup logger
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}))
-	slog.SetDefault(logger)
-
 	// Load config
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		logger.Error("failed to load config", "error", err)
+		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
+
+	// Setup logger
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(cfg.Log.Level)); err != nil {
+		level = slog.LevelInfo
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: level,
+	}))
+	slog.SetDefault(logger)
 
 	// Setup algorithm registry
 	registry := cogs.NewRegistry()
@@ -53,16 +57,19 @@ func main() {
 	// Create cluster manager
 	clusterManager := cluster.NewManager()
 
-	// Create pricing provider
-	ctx := context.Background()
-	pricingProvider, err := pricing.NewAWSProvider(ctx, cfg.Pricing.RefreshIntervalMinutes)
-	if err != nil {
-		logger.Error("failed to initialize AWS pricing provider", "error", err)
-		os.Exit(1)
+	// Create the pricing service. Credentials are loaded on first use, so a
+	// cluster on one cloud needs no credentials for the others.
+	pricingService := pricing.NewService(pricing.Options{
+		CacheTTL:  time.Duration(cfg.Pricing.RefreshIntervalMinutes) * time.Minute,
+		GCPAPIKey: cfg.Pricing.GCPAPIKey,
+	})
+	pricingService.Preload()
+	if cfg.Pricing.GCPAPIKey == "" {
+		logger.Info("GCP pricing is off; set KCOGS_GCP_API_KEY to price GKE nodes")
 	}
 
 	// Create cluster-backed data provider
-	dataProvider := store.NewClusterDataProvider(clusterManager, pricingProvider)
+	dataProvider := store.NewClusterDataProvider(clusterManager, pricingService)
 
 	// Create and start server
 	server := api.NewServer(cfg, calculator, dataProvider, clusterManager, logger)

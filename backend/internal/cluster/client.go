@@ -3,10 +3,8 @@ package cluster
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
@@ -56,168 +54,6 @@ func (c *Client) Context() string {
 func (c *Client) IsHealthy(ctx context.Context) error {
 	_, err := c.clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{Limit: 1})
 	return err
-}
-
-// GetNodes returns all nodes in the cluster
-func (c *Client) GetNodes(ctx context.Context) ([]cogs.NodeInfo, error) {
-	nodeList, err := c.clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("listing nodes: %w", err)
-	}
-
-	nodes := make([]cogs.NodeInfo, 0, len(nodeList.Items))
-	for _, node := range nodeList.Items {
-		instanceType := node.Labels["node.kubernetes.io/instance-type"]
-		if instanceType == "" {
-			instanceType = node.Labels["beta.kubernetes.io/instance-type"]
-		}
-
-		region := node.Labels["topology.kubernetes.io/region"]
-		if region == "" {
-			region = node.Labels["failure-domain.beta.kubernetes.io/region"]
-		}
-
-		// Detect Fargate nodes
-		isFargate := node.Labels["eks.amazonaws.com/compute-type"] == "fargate"
-
-		cpuCapacity := node.Status.Capacity.Cpu().MilliValue()
-		memCapacity := node.Status.Capacity.Memory().Value()
-
-		nodes = append(nodes, cogs.NodeInfo{
-			Name:         node.Name,
-			ClusterName:  c.name,
-			InstanceType: instanceType,
-			Region:       region,
-			CPUCapacity:  cpuCapacity,
-			MemCapacity:  memCapacity,
-			CPUAlloc:     node.Status.Allocatable.Cpu().MilliValue(),
-			MemAlloc:     node.Status.Allocatable.Memory().Value(),
-			Labels:       node.Labels,
-			HourlyCost:   0, // Will be set by pricing provider
-			IsFargate:    isFargate,
-		})
-	}
-
-	return nodes, nil
-}
-
-// GetPods returns all pods in the cluster
-func (c *Client) GetPods(ctx context.Context, namespaces []string) ([]cogs.PodInfo, error) {
-	var allPods []cogs.PodInfo
-
-	if len(namespaces) == 0 {
-		namespaces = []string{""} // Empty string means all namespaces
-	}
-
-	for _, ns := range namespaces {
-		podList, err := c.clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
-			FieldSelector: "status.phase=Running",
-		})
-		if err != nil {
-			return nil, fmt.Errorf("listing pods in namespace %s: %w", ns, err)
-		}
-
-		for _, pod := range podList.Items {
-			if pod.Status.Phase != corev1.PodRunning {
-				continue
-			}
-
-			cpuRequest, memRequest := effectiveRequests(&pod.Spec)
-			fargateCPU, fargateMemory := parseFargateCapacity(pod.Annotations[fargateCapacityAnnotation])
-
-			workloadName, workloadKind := getWorkloadInfo(&pod)
-
-			allPods = append(allPods, cogs.PodInfo{
-				Name:          pod.Name,
-				Namespace:     pod.Namespace,
-				ClusterName:   c.name,
-				NodeName:      pod.Spec.NodeName,
-				WorkloadName:  workloadName,
-				WorkloadKind:  workloadKind,
-				CPURequest:    cpuRequest,
-				MemoryRequest: memRequest,
-				FargateCPU:    fargateCPU,
-				FargateMemory: fargateMemory,
-				Labels:        pod.Labels,
-			})
-		}
-	}
-
-	return allPods, nil
-}
-
-// fargateCapacityAnnotation is set by EKS on each Fargate pod and holds the size
-// AWS provisioned and bills for it, for example "0.25vCPU 0.5GB".
-const fargateCapacityAnnotation = "CapacityProvisioned"
-
-// parseFargateCapacity returns the millicores and bytes in a CapacityProvisioned
-// value, or zeros if the value is empty or malformed.
-func parseFargateCapacity(value string) (int64, int64) {
-	var vCPU, gb float64
-	if _, err := fmt.Sscanf(value, "%fvCPU %fGB", &vCPU, &gb); err != nil {
-		return 0, 0
-	}
-	return int64(vCPU * 1000), int64(gb * 1024 * 1024 * 1024)
-}
-
-// effectiveRequests returns a pod's CPU (millicores) and memory (bytes) requests
-// the way the scheduler counts them: app containers plus native sidecars, or the
-// init-container peak if that is higher, plus any pod overhead.
-func effectiveRequests(spec *corev1.PodSpec) (int64, int64) {
-	var cpu, mem int64
-	for _, c := range spec.Containers {
-		cpu += c.Resources.Requests.Cpu().MilliValue()
-		mem += c.Resources.Requests.Memory().Value()
-	}
-
-	var sidecarCPU, sidecarMem, initPeakCPU, initPeakMem int64
-	for _, c := range spec.InitContainers {
-		reqCPU := c.Resources.Requests.Cpu().MilliValue()
-		reqMem := c.Resources.Requests.Memory().Value()
-
-		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			sidecarCPU += reqCPU
-			sidecarMem += reqMem
-			initPeakCPU = max(initPeakCPU, sidecarCPU)
-			initPeakMem = max(initPeakMem, sidecarMem)
-			continue
-		}
-
-		// Sidecars started earlier keep running alongside this init container
-		initPeakCPU = max(initPeakCPU, sidecarCPU+reqCPU)
-		initPeakMem = max(initPeakMem, sidecarMem+reqMem)
-	}
-
-	cpu = max(cpu+sidecarCPU, initPeakCPU) + spec.Overhead.Cpu().MilliValue()
-	mem = max(mem+sidecarMem, initPeakMem) + spec.Overhead.Memory().Value()
-	return cpu, mem
-}
-
-// getWorkloadInfo extracts the owning workload name and kind from a pod
-func getWorkloadInfo(pod *corev1.Pod) (string, string) {
-	for _, owner := range pod.OwnerReferences {
-		if owner.Controller != nil && *owner.Controller {
-			// ReplicaSets are owned by Deployments - resolve to the Deployment name
-			// ReplicaSet names follow the pattern: <deployment-name>-<pod-template-hash>
-			if owner.Kind == "ReplicaSet" {
-				deploymentName := resolveDeploymentName(owner.Name)
-				return deploymentName, "Deployment"
-			}
-			return owner.Name, owner.Kind
-		}
-	}
-	return pod.Name, "Pod"
-}
-
-// resolveDeploymentName extracts the Deployment name from a ReplicaSet name
-// ReplicaSet names are formatted as: <deployment-name>-<pod-template-hash>
-func resolveDeploymentName(replicaSetName string) string {
-	// Find the last hyphen and strip the hash suffix
-	lastHyphen := strings.LastIndex(replicaSetName, "-")
-	if lastHyphen > 0 {
-		return replicaSetName[:lastHyphen]
-	}
-	return replicaSetName
 }
 
 // Manager manages multiple cluster connections
@@ -425,42 +261,57 @@ type ClusterInfo struct {
 	Status  string `json:"status"`
 }
 
-// GetAllNodes returns nodes from all connected clusters
-func (m *Manager) GetAllNodes(ctx context.Context) ([]cogs.NodeInfo, error) {
+// Read returns the nodes and running pods of the named connected clusters,
+// or of every connected cluster when names is empty. Clusters are read
+// concurrently; the first failure fails the read.
+func (m *Manager) Read(ctx context.Context, names []string) ([]cogs.NodeInfo, []cogs.PodInfo, error) {
 	m.mu.RLock()
-	clients := make([]*Client, 0, len(m.clients))
-	for _, c := range m.clients {
-		clients = append(clients, c)
+	var clients []*Client
+	if len(names) == 0 {
+		for _, c := range m.clients {
+			clients = append(clients, c)
+		}
+	} else {
+		for _, name := range names {
+			if c, ok := m.clients[name]; ok {
+				clients = append(clients, c)
+			}
+		}
 	}
 	m.mu.RUnlock()
+
+	type clusterData struct {
+		nodes []cogs.NodeInfo
+		pods  []cogs.PodInfo
+		err   error
+	}
+	results := make([]clusterData, len(clients))
+	var wg sync.WaitGroup
+	for i, client := range clients {
+		wg.Go(func() {
+			nodes, err := client.GetNodes(ctx)
+			if err != nil {
+				results[i].err = fmt.Errorf("getting nodes from %s: %w", client.Name(), err)
+				return
+			}
+			pods, err := client.GetPods(ctx)
+			if err != nil {
+				results[i].err = fmt.Errorf("getting pods from %s: %w", client.Name(), err)
+				return
+			}
+			results[i] = clusterData{nodes: nodes, pods: pods}
+		})
+	}
+	wg.Wait()
 
 	var allNodes []cogs.NodeInfo
-	for _, client := range clients {
-		nodes, err := client.GetNodes(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("getting nodes from %s: %w", client.Name(), err)
-		}
-		allNodes = append(allNodes, nodes...)
-	}
-	return allNodes, nil
-}
-
-// GetAllPods returns pods from all connected clusters
-func (m *Manager) GetAllPods(ctx context.Context, namespaces []string) ([]cogs.PodInfo, error) {
-	m.mu.RLock()
-	clients := make([]*Client, 0, len(m.clients))
-	for _, c := range m.clients {
-		clients = append(clients, c)
-	}
-	m.mu.RUnlock()
-
 	var allPods []cogs.PodInfo
-	for _, client := range clients {
-		pods, err := client.GetPods(ctx, namespaces)
-		if err != nil {
-			return nil, fmt.Errorf("getting pods from %s: %w", client.Name(), err)
+	for _, result := range results {
+		if result.err != nil {
+			return nil, nil, result.err
 		}
-		allPods = append(allPods, pods...)
+		allNodes = append(allNodes, result.nodes...)
+		allPods = append(allPods, result.pods...)
 	}
-	return allPods, nil
+	return allNodes, allPods, nil
 }

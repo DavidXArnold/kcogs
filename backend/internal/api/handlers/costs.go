@@ -1,14 +1,17 @@
 package handlers
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/cogs"
+	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/pricing"
 	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/store"
 )
 
@@ -26,136 +29,166 @@ func NewCostsHandler(calculator *cogs.Calculator, provider store.DataProvider) *
 	}
 }
 
-// GetCosts handles GET /api/v1/costs
-func (h *CostsHandler) GetCosts(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+// costQuery is a cost request's filters and algorithm.
+type costQuery struct {
+	clusters    []string
+	namespaces  []string
+	algorithmID cogs.AlgorithmID
+}
 
-	// Parse query params
-	clusters := parseCSV(r.URL.Query().Get("cluster"))
-	namespaces := parseCSV(r.URL.Query().Get("namespace"))
-	algorithmID := cogs.AlgorithmID(r.URL.Query().Get("algorithm"))
-
-	// Fetch data
-	nodes, err := h.provider.GetNodes(ctx, clusters)
-	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "Failed to fetch nodes", err.Error())
-		return
+func parseCostQuery(r *http.Request) costQuery {
+	query := r.URL.Query()
+	return costQuery{
+		clusters:    parseCSV(query.Get("cluster")),
+		namespaces:  parseCSV(query.Get("namespace")),
+		algorithmID: cogs.AlgorithmID(query.Get("algorithm")),
 	}
+}
 
-	pods, err := h.provider.GetPods(ctx, clusters, namespaces)
+// costs reads the selected clusters and allocates their costs. Pods in every
+// namespace take part, since each node's cost is shared by all its tenants;
+// the namespace filter only selects which rows the response shows.
+func (h *CostsHandler) costs(w http.ResponseWriter, r *http.Request) (costQuery, store.Snapshot, *cogs.CalculationResult, bool) {
+	q := parseCostQuery(r)
+	snapshot, err := h.provider.Snapshot(r.Context(), q.clusters)
 	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "Failed to fetch pods", err.Error())
-		return
+		h.sendError(w, http.StatusInternalServerError, "Failed to read clusters", err.Error())
+		return q, snapshot, nil, false
 	}
-
-	// Recalculate Fargate costs from the size AWS bills for each pod
-	nodes = h.provider.RecalculateFargateCosts(ctx, nodes, pods)
-
-	// Calculate costs
-	result, err := h.calculator.Calculate(ctx, algorithmID, nodes, pods, cogs.AlgorithmParams{})
+	result, err := h.calculator.Calculate(r.Context(), q.algorithmID, snapshot.Nodes, snapshot.Pods, cogs.AlgorithmParams{})
 	if err != nil {
 		h.sendError(w, http.StatusBadRequest, "Failed to calculate costs", err.Error())
+		return q, snapshot, nil, false
+	}
+	return q, snapshot, result, true
+}
+
+// GetCosts handles GET /api/v1/costs
+func (h *CostsHandler) GetCosts(w http.ResponseWriter, r *http.Request) {
+	q, snapshot, result, ok := h.costs(w, r)
+	if !ok {
 		return
 	}
-
-	// Build response
-	resp := h.buildCostResponse(result, nodes, pods, clusters, namespaces)
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	resp := newCostResponse(result, snapshot, q)
+	resp.Clusters = clusterDTOs(result, snapshot.Nodes)
+	resp.Namespaces = namespaceDTOs(result, q.namespaces)
+	resp.Workloads = workloadDTOs(result, q.namespaces)
+	resp.Nodes = nodeDTOs(snapshot)
+	writeJSON(w, resp)
 }
 
 // GetClusterCosts handles GET /api/v1/costs/clusters
 func (h *CostsHandler) GetClusterCosts(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	clusters := parseCSV(r.URL.Query().Get("cluster"))
-	algorithmID := cogs.AlgorithmID(r.URL.Query().Get("algorithm"))
-
-	nodes, err := h.provider.GetNodes(ctx, clusters)
-	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "Failed to fetch nodes", err.Error())
+	q, snapshot, result, ok := h.costs(w, r)
+	if !ok {
 		return
 	}
+	q.namespaces = nil
+	resp := newCostResponse(result, snapshot, q)
+	resp.Clusters = clusterDTOs(result, snapshot.Nodes)
+	writeJSON(w, resp)
+}
 
-	pods, err := h.provider.GetPods(ctx, clusters, nil)
-	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "Failed to fetch pods", err.Error())
+// GetNamespaceCosts handles GET /api/v1/costs/namespaces
+func (h *CostsHandler) GetNamespaceCosts(w http.ResponseWriter, r *http.Request) {
+	q, snapshot, result, ok := h.costs(w, r)
+	if !ok {
 		return
 	}
+	resp := newCostResponse(result, snapshot, q)
+	resp.Namespaces = namespaceDTOs(result, q.namespaces)
+	writeJSON(w, resp)
+}
 
-	// Recalculate Fargate costs from the size AWS bills for each pod
-	nodes = h.provider.RecalculateFargateCosts(ctx, nodes, pods)
+func writeJSON(w http.ResponseWriter, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(body)
+}
 
-	result, err := h.calculator.Calculate(ctx, algorithmID, nodes, pods, cogs.AlgorithmParams{})
-	if err != nil {
-		h.sendError(w, http.StatusBadRequest, "Failed to calculate costs", err.Error())
-		return
-	}
-
-	// Build cluster-focused response
-	clusterDTOs := make([]ClusterCostDTO, 0, len(result.ClusterCosts))
-	for _, cc := range result.ClusterCosts {
-		clusterDTOs = append(clusterDTOs, ClusterCostDTO{
-			Name:           cc.ClusterName,
-			TotalCost:      float64(cc.TotalCost),
-			NodeCount:      cc.NodeCount,
-			PodCount:       cc.PodCount,
-			NamespaceCount: len(cc.NamespaceCosts),
-		})
-	}
-
+// newCostResponse holds what every cost response carries: the total and
+// which nodes have no price, and why.
+func newCostResponse(result *cogs.CalculationResult, snapshot store.Snapshot, q costQuery) CostResponse {
 	resp := CostResponse{
 		Timestamp: result.Timestamp,
 		Algorithm: AlgorithmMeta{ID: string(result.AlgorithmID)},
 		TotalCost: float64(result.TotalCost),
 		Currency:  "USD",
-		Clusters:  clusterDTOs,
-		Filters:   AppliedFilters{Clusters: clusters},
+		Filters:   AppliedFilters{Clusters: q.clusters, Namespaces: q.namespaces},
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	type issueKey struct{ cluster, cloud, issue string }
+	counts := make(map[issueKey]int)
+	for _, node := range snapshot.Nodes {
+		if node.Priced {
+			continue
+		}
+		resp.UnpricedNodes++
+		counts[issueKey{node.ClusterName, node.Cloud, node.PricingIssue}]++
+		if node.PricingIssue == string(pricing.IssuePending) {
+			resp.PricingPending = true
+		}
+	}
+	for key, count := range counts {
+		resp.PricingIssues = append(resp.PricingIssues, PricingIssueDTO{
+			Cluster: key.cluster, Cloud: key.cloud, Issue: key.issue, NodeCount: count,
+		})
+	}
+	slices.SortFunc(resp.PricingIssues, func(a, b PricingIssueDTO) int {
+		return cmp.Or(cmp.Compare(a.Cluster, b.Cluster), cmp.Compare(a.Cloud, b.Cloud), cmp.Compare(a.Issue, b.Issue))
+	})
+	return resp
 }
 
-// GetNamespaceCosts handles GET /api/v1/costs/namespaces
-func (h *CostsHandler) GetNamespaceCosts(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func clusterDTOs(result *cogs.CalculationResult, nodes []cogs.NodeInfo) []ClusterCostDTO {
+	regions := make(map[string]map[string]bool)
+	clouds := make(map[string]map[string]bool)
+	for _, node := range nodes {
+		addTo(regions, node.ClusterName, node.Region)
+		addTo(clouds, node.ClusterName, node.Cloud)
+	}
+	dtos := make([]ClusterCostDTO, 0, len(result.ClusterCosts))
+	for _, cc := range result.ClusterCosts {
+		dtos = append(dtos, ClusterCostDTO{
+			Name:              cc.ClusterName,
+			Region:            strings.Join(slices.Sorted(maps.Keys(regions[cc.ClusterName])), ", "),
+			Clouds:            slices.Sorted(maps.Keys(clouds[cc.ClusterName])),
+			TotalCost:         float64(cc.TotalCost),
+			IdleCost:          float64(cc.IdleCost),
+			NodeCount:         cc.NodeCount,
+			UnpricedNodeCount: cc.UnpricedNodeCount,
+			PodCount:          cc.PodCount,
+			NamespaceCount:    len(cc.NamespaceCosts),
+		})
+	}
+	return dtos
+}
 
-	clusters := parseCSV(r.URL.Query().Get("cluster"))
-	namespaces := parseCSV(r.URL.Query().Get("namespace"))
-	algorithmID := cogs.AlgorithmID(r.URL.Query().Get("algorithm"))
-
-	nodes, err := h.provider.GetNodes(ctx, clusters)
-	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "Failed to fetch nodes", err.Error())
+func addTo(sets map[string]map[string]bool, key, value string) {
+	if value == "" {
 		return
 	}
-
-	pods, err := h.provider.GetPods(ctx, clusters, namespaces)
-	if err != nil {
-		h.sendError(w, http.StatusInternalServerError, "Failed to fetch pods", err.Error())
-		return
+	if sets[key] == nil {
+		sets[key] = make(map[string]bool)
 	}
+	sets[key][value] = true
+}
 
-	// Recalculate Fargate costs from the size AWS bills for each pod
-	nodes = h.provider.RecalculateFargateCosts(ctx, nodes, pods)
+// inNamespaces reports whether a namespace passes the filter.
+func inNamespaces(namespace string, namespaces []string) bool {
+	return len(namespaces) == 0 || slices.Contains(namespaces, namespace)
+}
 
-	result, err := h.calculator.Calculate(ctx, algorithmID, nodes, pods, cogs.AlgorithmParams{})
-	if err != nil {
-		h.sendError(w, http.StatusBadRequest, "Failed to calculate costs", err.Error())
-		return
-	}
-
-	// Build namespace-focused response
-	var nsDTOs []NamespaceCostDTO
+func namespaceDTOs(result *cogs.CalculationResult, namespaces []string) []NamespaceCostDTO {
+	var dtos []NamespaceCostDTO
 	for clusterName, cc := range result.ClusterCosts {
 		for nsName, nc := range cc.NamespaceCosts {
+			if !inNamespaces(nsName, namespaces) {
+				continue
+			}
 			podCount := 0
 			for _, wc := range nc.WorkloadCosts {
 				podCount += len(wc.Pods)
 			}
-			nsDTOs = append(nsDTOs, NamespaceCostDTO{
+			dtos = append(dtos, NamespaceCostDTO{
 				Cluster:   clusterName,
 				Namespace: nsName,
 				TotalCost: float64(nc.TotalCost),
@@ -163,76 +196,25 @@ func (h *CostsHandler) GetNamespaceCosts(w http.ResponseWriter, r *http.Request)
 			})
 		}
 		if showIdle(cc, namespaces) {
-			nsDTOs = append(nsDTOs, idleNamespaceDTO(cc))
+			dtos = append(dtos, idleNamespaceDTO(cc))
 		}
 	}
-
-	resp := CostResponse{
-		Timestamp:  result.Timestamp,
-		Algorithm:  AlgorithmMeta{ID: string(result.AlgorithmID)},
-		TotalCost:  float64(result.TotalCost),
-		Currency:   "USD",
-		Namespaces: nsDTOs,
-		Filters:    AppliedFilters{Clusters: clusters, Namespaces: namespaces},
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	return dtos
 }
 
-// buildCostResponse creates the full cost response from calculation result
-func (h *CostsHandler) buildCostResponse(result *cogs.CalculationResult, nodes []cogs.NodeInfo, pods []cogs.PodInfo, clusters, namespaces []string) CostResponse {
-	var clusterDTOs []ClusterCostDTO
-	var nsDTOs []NamespaceCostDTO
-	var wlDTOs []WorkloadCostDTO
-
-	// Count pods per node
-	podCountByNode := make(map[string]int)
-	for _, pod := range pods {
-		key := pod.ClusterName + "/" + pod.NodeName
-		podCountByNode[key]++
-	}
-
-	// Build node DTOs
-	var nodeDTOs []NodeCostDTO
-	for _, node := range nodes {
-		key := node.ClusterName + "/" + node.Name
-		instanceType := node.InstanceType
-		if node.IsFargate {
-			instanceType = "Fargate"
-		}
-		nodeDTOs = append(nodeDTOs, NodeCostDTO{
-			Cluster:        node.ClusterName,
-			Name:           node.Name,
-			InstanceType:   instanceType,
-			Region:         node.Region,
-			HourlyCost:     float64(node.HourlyCost),
-			PodCount:       podCountByNode[key],
-			CPUCapacity:    formatCPU(node.CPUCapacity),
-			MemCapacity:    formatMemory(node.MemCapacity),
-			CPUCapacityRaw: node.CPUCapacity,
-			MemCapacityRaw: node.MemCapacity,
-		})
-	}
-
+func workloadDTOs(result *cogs.CalculationResult, namespaces []string) []WorkloadCostDTO {
+	var dtos []WorkloadCostDTO
 	for _, cc := range result.ClusterCosts {
-		clusterDTOs = append(clusterDTOs, ClusterCostDTO{
-			Name:           cc.ClusterName,
-			TotalCost:      float64(cc.TotalCost),
-			NodeCount:      cc.NodeCount,
-			PodCount:       cc.PodCount,
-			NamespaceCount: len(cc.NamespaceCosts),
-		})
-
 		for nsName, nc := range cc.NamespaceCosts {
-			podCount := 0
+			if !inNamespaces(nsName, namespaces) {
+				continue
+			}
 			for _, wc := range nc.WorkloadCosts {
-				podCount += len(wc.Pods)
 				// Skip internal workload types
 				if wc.Kind == "AutoscalingListener" {
 					continue
 				}
-				wlDTOs = append(wlDTOs, WorkloadCostDTO{
+				dtos = append(dtos, WorkloadCostDTO{
 					Cluster:   cc.ClusterName,
 					Namespace: nsName,
 					Name:      wc.Name,
@@ -241,16 +223,9 @@ func (h *CostsHandler) buildCostResponse(result *cogs.CalculationResult, nodes [
 					PodCount:  len(wc.Pods),
 				})
 			}
-			nsDTOs = append(nsDTOs, NamespaceCostDTO{
-				Cluster:   cc.ClusterName,
-				Namespace: nsName,
-				TotalCost: float64(nc.TotalCost),
-				PodCount:  podCount,
-			})
 		}
 		if showIdle(cc, namespaces) {
-			nsDTOs = append(nsDTOs, idleNamespaceDTO(cc))
-			wlDTOs = append(wlDTOs, WorkloadCostDTO{
+			dtos = append(dtos, WorkloadCostDTO{
 				Cluster:   cc.ClusterName,
 				Namespace: idleName,
 				Name:      idleName,
@@ -260,21 +235,43 @@ func (h *CostsHandler) buildCostResponse(result *cogs.CalculationResult, nodes [
 			})
 		}
 	}
+	return dtos
+}
 
-	return CostResponse{
-		Timestamp:  time.Now(),
-		Algorithm:  AlgorithmMeta{ID: string(result.AlgorithmID)},
-		TotalCost:  float64(result.TotalCost),
-		Currency:   "USD",
-		Clusters:   clusterDTOs,
-		Namespaces: nsDTOs,
-		Workloads:  wlDTOs,
-		Nodes:      nodeDTOs,
-		Filters: AppliedFilters{
-			Clusters:   clusters,
-			Namespaces: namespaces,
-		},
+func nodeDTOs(snapshot store.Snapshot) []NodeCostDTO {
+	podCountByNode := make(map[string]int)
+	for _, pod := range snapshot.Pods {
+		podCountByNode[pod.ClusterName+"/"+pod.NodeName]++
 	}
+	dtos := make([]NodeCostDTO, 0, len(snapshot.Nodes))
+	for _, node := range snapshot.Nodes {
+		instanceType := node.InstanceType
+		if node.IsFargate {
+			instanceType = "Fargate"
+		}
+		var hourlyCost *float64
+		if node.Priced {
+			cost := float64(node.HourlyCost)
+			hourlyCost = &cost
+		}
+		dtos = append(dtos, NodeCostDTO{
+			Cluster:        node.ClusterName,
+			Name:           node.Name,
+			InstanceType:   instanceType,
+			Region:         node.Region,
+			Zone:           node.Zone,
+			Cloud:          node.Cloud,
+			Capacity:       node.Capacity,
+			HourlyCost:     hourlyCost,
+			PricingIssue:   node.PricingIssue,
+			PodCount:       podCountByNode[node.ClusterName+"/"+node.Name],
+			CPUCapacity:    formatCPU(node.CPUCapacity),
+			MemCapacity:    formatMemory(node.MemCapacity),
+			CPUCapacityRaw: node.CPUCapacity,
+			MemCapacityRaw: node.MemCapacity,
+		})
+	}
+	return dtos
 }
 
 // idleName labels the rows holding node cost no pod is charged for. Parentheses

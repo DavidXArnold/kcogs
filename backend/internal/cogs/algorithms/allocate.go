@@ -35,10 +35,18 @@ func allocate(id cogs.AlgorithmID, input cogs.CalculationInput, shares shareFunc
 		}
 
 		for _, node := range nodes {
+			nodePods := podsByNode[nodeKey(node.ClusterName, node.Name)]
+			clusterCost.PodCount += len(nodePods)
+
+			// An unknown price is not a zero price: leave the node and its pods
+			// out of every total rather than show them as free
+			if !node.Priced {
+				clusterCost.UnpricedNodeCount++
+				continue
+			}
+
 			// A node is billed whether or not anything is scheduled on it
 			clusterCost.TotalCost += node.HourlyCost
-
-			nodePods := podsByNode[nodeKey(node.ClusterName, node.Name)]
 			share := shares(node, nodePods)
 
 			var allocated cogs.CostValue
@@ -61,8 +69,6 @@ func allocate(id cogs.AlgorithmID, input cogs.CalculationInput, shares shareFunc
 					CPURequest: pod.CPURequest,
 					MemRequest: pod.MemoryRequest,
 				})
-
-				clusterCost.PodCount++
 			}
 
 			if idle := node.HourlyCost - allocated; float64(idle) > idleTolerance {

@@ -3,407 +3,227 @@ package pricing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
+	"maps"
+	"math"
+	"net/http"
+	"slices"
 	"strconv"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/pricing"
 	"github.com/aws/aws-sdk-go-v2/service/pricing/types"
-
-	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/cogs"
+	"github.com/aws/smithy-go"
 )
 
-// AWSProvider implements Provider using the AWS Price List API
-type AWSProvider struct {
-	client        *pricing.Client
-	cache         map[string]cogs.CostValue // key: "region:instanceType"
-	fargateCache  map[string]*FargatePricing // key: region
-	cacheMu       sync.RWMutex
-	cacheExpiry   time.Time
-	cacheDuration time.Duration
+// credentialErrorCodes are the AWS codes for rejected credentials: the Price
+// List API's JSON-protocol codes, and EC2's AuthFailure.
+var credentialErrorCodes = []string{
+	"UnrecognizedClientException", "InvalidSignatureException", "IncompleteSignature",
+	"ExpiredTokenException", "InvalidClientTokenId", "SignatureDoesNotMatch", "AuthFailure",
 }
 
-// NewAWSProvider creates a new AWS pricing provider
-func NewAWSProvider(ctx context.Context, cacheDurationMinutes int) (*AWSProvider, error) {
-	// AWS Pricing API is only available in us-east-1 and ap-south-1
+// accessDeniedErrorCodes are the Price List API's and EC2's codes for a
+// request the credentials may not make.
+var accessDeniedErrorCodes = []string{"AccessDeniedException", "UnauthorizedOperation"}
+
+// classifyAWSError marks an AWS API error that the credentials or their
+// permissions caused. Other errors (network, throttling, service failures)
+// pass through unchanged.
+func classifyAWSError(err error) error {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	switch {
+	case slices.Contains(accessDeniedErrorCodes, apiErr.ErrorCode()):
+		return fmt.Errorf("%w: %w", ErrAccessDenied, err)
+	case slices.Contains(credentialErrorCodes, apiErr.ErrorCode()):
+		return fmt.Errorf("%w: %w", ErrCredentials, err)
+	default:
+		return err
+	}
+}
+
+// AWSPriceLookup prices EC2 instances and EKS Fargate capacity with the AWS
+// SDK's default credential chain (AWS_PROFILE, environment, SSO, and so on).
+type AWSPriceLookup struct {
+	client *pricing.Client
+	// credentials sign EC2 Spot price requests.
+	credentials aws.CredentialsProvider
+	// httpClient sends EC2 Spot price requests: the config's client when the
+	// profile sets one (a CA bundle, say), so they go out like the Price List
+	// API's.
+	httpClient aws.HTTPClient
+	// ec2Endpoint is the EC2 endpoint of a region.
+	ec2Endpoint func(region string) string
+}
+
+// NewAWSPriceLookup loads the default AWS configuration and retrieves its
+// credentials once, so missing credentials or an expired SSO session report
+// as ErrCredentials before any price is looked up.
+func NewAWSPriceLookup(ctx context.Context) (*AWSPriceLookup, error) {
+	// The Price List API is served from us-east-1 for every region's prices.
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"))
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrCredentials, err)
 	}
-
-	client := pricing.NewFromConfig(cfg)
-
-	// Validate credentials by making a test API call
-	if err := validateCredentials(ctx, client); err != nil {
-		return nil, err
+	if cfg.Credentials == nil {
+		return nil, fmt.Errorf("%w: no AWS credentials are configured", ErrCredentials)
 	}
-
-	return &AWSProvider{
-		client:        client,
-		cache:         make(map[string]cogs.CostValue),
-		fargateCache:  make(map[string]*FargatePricing),
-		cacheDuration: time.Duration(cacheDurationMinutes) * time.Minute,
+	// The config's credentials cache keeps the result for the pricing requests.
+	if _, err := cfg.Credentials.Retrieve(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCredentials, err)
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	return &AWSPriceLookup{
+		client:      pricing.NewFromConfig(cfg),
+		credentials: cfg.Credentials,
+		httpClient:  httpClient,
+		ec2Endpoint: ec2Endpoint,
 	}, nil
 }
 
-// validateCredentials checks that AWS credentials are configured and have access to the Pricing API
-func validateCredentials(ctx context.Context, client *pricing.Client) error {
-	// Make a minimal API call to validate credentials
-	_, err := client.DescribeServices(ctx, &pricing.DescribeServicesInput{
-		ServiceCode: aws.String("AmazonEC2"),
-		MaxResults:  aws.Int32(1),
-	})
-	if err != nil {
-		return fmt.Errorf("AWS credentials not found or invalid: %w", err)
+// VM returns the Linux shared-tenancy EC2 rate in USD per hour: the public
+// on-demand list price, or the current Spot price in the VM's zone.
+func (lookup *AWSPriceLookup) VM(ctx context.Context, vm VM) (float64, error) {
+	if vm.Spot {
+		return lookup.spotPrice(ctx, vm)
 	}
-	return nil
+	return ec2ListPrice(ctx, func(ctx context.Context, filters map[string]string) ([]string, error) {
+		return lookup.queryProducts(ctx, "AmazonEC2", filters, "")
+	}, vm.Region, vm.InstanceType)
 }
 
-// GetEC2Price returns the hourly on-demand price for an EC2 instance type
-func (p *AWSProvider) GetEC2Price(ctx context.Context, region, instanceType string) (cogs.CostValue, error) {
-	cacheKey := fmt.Sprintf("%s:%s", region, instanceType)
-
-	// Check cache first
-	p.cacheMu.RLock()
-	if price, ok := p.cache[cacheKey]; ok && time.Now().Before(p.cacheExpiry) {
-		p.cacheMu.RUnlock()
-		return price, nil
+// queryProducts reads every page of a GetProducts query. Filters match the
+// region code rather than the location name, so new regions need no mapping.
+func (lookup *AWSPriceLookup) queryProducts(ctx context.Context, service string, filters map[string]string, usageContains string) ([]string, error) {
+	request := &pricing.GetProductsInput{ServiceCode: aws.String(service)}
+	for _, key := range slices.Sorted(maps.Keys(filters)) {
+		request.Filters = append(request.Filters, types.Filter{
+			Type: types.FilterTypeTermMatch, Field: aws.String(key), Value: aws.String(filters[key]),
+		})
 	}
-	p.cacheMu.RUnlock()
+	if usageContains != "" {
+		request.Filters = append(request.Filters, types.Filter{
+			Type: types.FilterTypeContains, Field: aws.String("usagetype"), Value: aws.String(usageContains),
+		})
+	}
+	pages := pricing.NewGetProductsPaginator(lookup.client, request, func(options *pricing.GetProductsPaginatorOptions) {
+		options.StopOnDuplicateToken = true
+	})
+	var products []string
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, classifyAWSError(err)
+		}
+		products = append(products, page.PriceList...)
+	}
+	return products, nil
+}
 
-	// Fetch from API
-	price, err := p.fetchPrice(ctx, region, instanceType)
+// ec2ListPrice is the on-demand rate of a Linux instance with no
+// pre-installed software, on shared tenancy, that is running (not a capacity
+// reservation's unused capacity). Every row the filters match must agree.
+func ec2ListPrice(ctx context.Context, query func(context.Context, map[string]string) ([]string, error), region, instanceType string) (float64, error) {
+	products, err := query(ctx, map[string]string{
+		"regionCode": region, "instanceType": instanceType,
+		"productFamily": "Compute Instance", "operation": "RunInstances",
+		"operatingSystem": "Linux", "tenancy": "Shared", "preInstalledSw": "NA", "capacitystatus": "Used",
+	})
 	if err != nil {
 		return 0, err
 	}
+	return hourlyPriceFromProducts(products)
+}
 
-	// Update cache
-	p.cacheMu.Lock()
-	p.cache[cacheKey] = price
-	if p.cacheExpiry.IsZero() || time.Now().After(p.cacheExpiry) {
-		p.cacheExpiry = time.Now().Add(p.cacheDuration)
+func hourlyPriceFromProducts(products []string) (float64, error) {
+	var rates []float64
+	for _, product := range products {
+		matches, err := onDemandHourlyRates(product)
+		if err != nil {
+			return 0, err
+		}
+		rates = append(rates, matches...)
 	}
-	p.cacheMu.Unlock()
+	return singleHourlyRate(rates)
+}
 
+type priceDimension struct {
+	Unit         string            `json:"unit"`
+	BeginRange   string            `json:"beginRange"`
+	EndRange     string            `json:"endRange"`
+	PricePerUnit map[string]string `json:"pricePerUnit"`
+}
+
+// onDemandHourlyRates are a product's untiered hourly on-demand rates.
+// Reserved terms and other units (storage, say) are left out.
+func onDemandHourlyRates(product string) ([]float64, error) {
+	var entry struct {
+		Terms struct {
+			OnDemand map[string]struct {
+				Dimensions map[string]priceDimension `json:"priceDimensions"`
+			} `json:"OnDemand"`
+		} `json:"terms"`
+	}
+	if err := json.Unmarshal([]byte(product), &entry); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRateMissing, err)
+	}
+	var hourly []float64
+	for _, term := range entry.Terms.OnDemand {
+		for _, dimension := range term.Dimensions {
+			if !dimension.isHourly() {
+				continue
+			}
+			price, err := dimension.hourlyUSD()
+			if err != nil {
+				return nil, err
+			}
+			hourly = append(hourly, price)
+		}
+	}
+	return hourly, nil
+}
+
+func (p priceDimension) isHourly() bool {
+	return (strings.EqualFold(p.Unit, "hrs") || strings.EqualFold(p.Unit, "hours")) && p.BeginRange == "0" && p.EndRange == "Inf"
+}
+
+func (p priceDimension) hourlyUSD() (float64, error) {
+	price, err := strconv.ParseFloat(p.PricePerUnit["USD"], 64)
+	if err != nil || price < 0 || math.IsNaN(price) || math.IsInf(price, 0) {
+		return 0, fmt.Errorf("%w: the price list returned an invalid hourly USD rate", ErrRateMissing)
+	}
 	return price, nil
 }
 
-// GetEC2Prices returns prices for multiple instance types
-func (p *AWSProvider) GetEC2Prices(ctx context.Context, region string, instanceTypes []string) (map[string]cogs.CostValue, error) {
-	result := make(map[string]cogs.CostValue)
-
-	for _, instanceType := range instanceTypes {
-		price, err := p.GetEC2Price(ctx, region, instanceType)
-		if err != nil {
-			// Log error but continue with other instance types
-			result[instanceType] = 0
-			continue
-		}
-		result[instanceType] = price
-	}
-
-	return result, nil
-}
-
-// RefreshCache forces a refresh of the pricing cache
-func (p *AWSProvider) RefreshCache(ctx context.Context) error {
-	p.cacheMu.Lock()
-	p.cache = make(map[string]cogs.CostValue)
-	p.fargateCache = make(map[string]*FargatePricing)
-	p.cacheExpiry = time.Time{}
-	p.cacheMu.Unlock()
-	return nil
-}
-
-// GetFargatePricing returns the per-unit pricing for Fargate in a region
-func (p *AWSProvider) GetFargatePricing(ctx context.Context, region string) (*FargatePricing, error) {
-	// Check cache first
-	p.cacheMu.RLock()
-	if pricing, ok := p.fargateCache[region]; ok && time.Now().Before(p.cacheExpiry) {
-		p.cacheMu.RUnlock()
-		return pricing, nil
-	}
-	p.cacheMu.RUnlock()
-
-	// Fetch from API
-	pricing, err := p.fetchFargatePricing(ctx, region)
+// Fargate returns the region's Linux x86 Fargate rates. They are listed
+// under ECS, with usage types such as "USE1-Fargate-vCPU-Hours:perCPU"; the
+// ARM, Windows, and ephemeral storage usage types don't contain these names.
+func (lookup *AWSPriceLookup) Fargate(ctx context.Context, region string) (FargateRates, error) {
+	cpu, err := lookup.fargateComponent(ctx, region, "-Fargate-vCPU-Hours:perCPU")
 	if err != nil {
-		return nil, err
+		return FargateRates{}, err
 	}
-
-	// Update cache
-	p.cacheMu.Lock()
-	p.fargateCache[region] = pricing
-	if p.cacheExpiry.IsZero() || time.Now().After(p.cacheExpiry) {
-		p.cacheExpiry = time.Now().Add(p.cacheDuration)
-	}
-	p.cacheMu.Unlock()
-
-	return pricing, nil
-}
-
-// fetchFargatePricing queries the AWS Price List API for Fargate pricing
-func (p *AWSProvider) fetchFargatePricing(ctx context.Context, region string) (*FargatePricing, error) {
-	locationName, ok := regionToLocation[region]
-	if !ok {
-		return nil, fmt.Errorf("unknown region: %s", region)
-	}
-
-	result := &FargatePricing{}
-
-	// Fetch vCPU pricing
-	cpuPrice, err := p.fetchFargateComponentPrice(ctx, locationName, "cputype", "perCPU")
+	memory, err := lookup.fargateComponent(ctx, region, "-Fargate-GB-Hours")
 	if err != nil {
-		return nil, fmt.Errorf("fetching Fargate vCPU price: %w", err)
+		return FargateRates{}, err
 	}
-	result.CPUPerHour = cpuPrice
+	return FargateRates{CPU: cpu, Memory: memory}, nil
+}
 
-	// Fetch Memory pricing
-	memPrice, err := p.fetchFargateComponentPrice(ctx, locationName, "memorytype", "perGB")
+func (lookup *AWSPriceLookup) fargateComponent(ctx context.Context, region, usage string) (float64, error) {
+	products, err := lookup.queryProducts(ctx, "AmazonECS", map[string]string{"regionCode": region}, usage)
 	if err != nil {
-		return nil, fmt.Errorf("fetching Fargate memory price: %w", err)
+		return 0, err
 	}
-	result.MemoryPerHour = memPrice
-
-	return result, nil
-}
-
-// fetchFargateComponentPrice fetches a specific Fargate pricing component. The
-// product is selected by attribute because usagetype values carry a region
-// prefix (for example "USW2-Fargate-GB-Hours").
-func (p *AWSProvider) fetchFargateComponentPrice(ctx context.Context, location, attribute, value string) (cogs.CostValue, error) {
-	input := &pricing.GetProductsInput{
-		ServiceCode: aws.String("AmazonEKS"),
-		Filters: []types.Filter{
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("location"),
-				Value: aws.String(location),
-			},
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String(attribute),
-				Value: aws.String(value),
-			},
-		},
-		MaxResults: aws.Int32(10),
-	}
-
-	output, err := p.client.GetProducts(ctx, input)
-	if err != nil {
-		return 0, fmt.Errorf("calling GetProducts: %w", err)
-	}
-
-	// Find the Fargate pricing in results
-	for _, priceJSON := range output.PriceList {
-		var product map[string]interface{}
-		if err := json.Unmarshal([]byte(priceJSON), &product); err != nil {
-			continue
-		}
-
-		// Check if this is a Fargate product
-		attrs, ok := product["product"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-		attributes, ok := attrs["attributes"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		// Look for Fargate in the usagetype or product family
-		usageTypeAttr, _ := attributes["usagetype"].(string)
-		if !containsFargate(usageTypeAttr) {
-			continue
-		}
-
-		price, err := parsePriceFromProduct(priceJSON)
-		if err != nil {
-			continue
-		}
-
-		return price, nil
-	}
-
-	// If we couldn't find pricing from API, use fallback prices (us-east-1 prices as baseline)
-	// These are approximate and should be updated periodically
-	slog.Warn("Fargate price not found, using us-east-1 fallback", "location", location, "attribute", attribute)
-	switch attribute {
-	case "cputype":
-		return cogs.CostValue(0.04048), nil // Fargate vCPU per hour
-	case "memorytype":
-		return cogs.CostValue(0.004445), nil // Fargate Memory per GB per hour
-	}
-
-	return 0, fmt.Errorf("no Fargate pricing found for %s in %s", value, location)
-}
-
-// containsFargate checks if a string contains Fargate-related identifiers
-func containsFargate(s string) bool {
-	return len(s) > 0 && (contains(s, "Fargate") || contains(s, "fargate"))
-}
-
-// contains is a simple case-sensitive substring check
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && containsAt(s, substr))
-}
-
-func containsAt(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
-}
-
-// fetchPrice queries the AWS Price List API for EC2 pricing
-func (p *AWSProvider) fetchPrice(ctx context.Context, region, instanceType string) (cogs.CostValue, error) {
-	locationName, ok := regionToLocation[region]
-	if !ok {
-		return 0, fmt.Errorf("unknown region: %s", region)
-	}
-
-	input := &pricing.GetProductsInput{
-		ServiceCode: aws.String("AmazonEC2"),
-		Filters: []types.Filter{
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("instanceType"),
-				Value: aws.String(instanceType),
-			},
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("location"),
-				Value: aws.String(locationName),
-			},
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("operatingSystem"),
-				Value: aws.String("Linux"),
-			},
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("tenancy"),
-				Value: aws.String("Shared"),
-			},
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("preInstalledSw"),
-				Value: aws.String("NA"),
-			},
-			{
-				Type:  types.FilterTypeTermMatch,
-				Field: aws.String("capacitystatus"),
-				Value: aws.String("Used"),
-			},
-		},
-		MaxResults: aws.Int32(1),
-	}
-
-	output, err := p.client.GetProducts(ctx, input)
-	if err != nil {
-		return 0, fmt.Errorf("calling GetProducts: %w", err)
-	}
-
-	if len(output.PriceList) == 0 {
-		return 0, fmt.Errorf("no pricing found for %s in %s", instanceType, region)
-	}
-
-	return parsePriceFromProduct(output.PriceList[0])
-}
-
-// parsePriceFromProduct extracts the hourly on-demand price from the AWS pricing JSON
-func parsePriceFromProduct(priceListJSON string) (cogs.CostValue, error) {
-	var product map[string]interface{}
-	if err := json.Unmarshal([]byte(priceListJSON), &product); err != nil {
-		return 0, fmt.Errorf("parsing price list JSON: %w", err)
-	}
-
-	terms, ok := product["terms"].(map[string]interface{})
-	if !ok {
-		return 0, fmt.Errorf("no terms in price list")
-	}
-
-	onDemand, ok := terms["OnDemand"].(map[string]interface{})
-	if !ok {
-		return 0, fmt.Errorf("no OnDemand terms in price list")
-	}
-
-	// Get the first (and usually only) offer
-	for _, offerVal := range onDemand {
-		offer, ok := offerVal.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		priceDimensions, ok := offer["priceDimensions"].(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		// Get the first price dimension
-		for _, dimVal := range priceDimensions {
-			dim, ok := dimVal.(map[string]interface{})
-			if !ok {
-				continue
-			}
-
-			pricePerUnit, ok := dim["pricePerUnit"].(map[string]interface{})
-			if !ok {
-				continue
-			}
-
-			usdStr, ok := pricePerUnit["USD"].(string)
-			if !ok {
-				continue
-			}
-
-			price, err := strconv.ParseFloat(usdStr, 64)
-			if err != nil {
-				return 0, fmt.Errorf("parsing USD price: %w", err)
-			}
-
-			return cogs.CostValue(price), nil
-		}
-	}
-
-	return 0, fmt.Errorf("could not extract price from product")
-}
-
-// regionToLocation maps AWS region codes to pricing API location names
-var regionToLocation = map[string]string{
-	"us-east-1":      "US East (N. Virginia)",
-	"us-east-2":      "US East (Ohio)",
-	"us-west-1":      "US West (N. California)",
-	"us-west-2":      "US West (Oregon)",
-	"af-south-1":     "Africa (Cape Town)",
-	"ap-east-1":      "Asia Pacific (Hong Kong)",
-	"ap-south-1":     "Asia Pacific (Mumbai)",
-	"ap-south-2":     "Asia Pacific (Hyderabad)",
-	"ap-southeast-1": "Asia Pacific (Singapore)",
-	"ap-southeast-2": "Asia Pacific (Sydney)",
-	"ap-southeast-3": "Asia Pacific (Jakarta)",
-	"ap-southeast-4": "Asia Pacific (Melbourne)",
-	"ap-northeast-1": "Asia Pacific (Tokyo)",
-	"ap-northeast-2": "Asia Pacific (Seoul)",
-	"ap-northeast-3": "Asia Pacific (Osaka)",
-	"ca-central-1":   "Canada (Central)",
-	"ca-west-1":      "Canada West (Calgary)",
-	"eu-central-1":   "EU (Frankfurt)",
-	"eu-central-2":   "EU (Zurich)",
-	"eu-west-1":      "EU (Ireland)",
-	"eu-west-2":      "EU (London)",
-	"eu-west-3":      "EU (Paris)",
-	"eu-south-1":     "EU (Milan)",
-	"eu-south-2":     "EU (Spain)",
-	"eu-north-1":     "EU (Stockholm)",
-	"il-central-1":   "Israel (Tel Aviv)",
-	"me-south-1":     "Middle East (Bahrain)",
-	"me-central-1":   "Middle East (UAE)",
-	"sa-east-1":      "South America (Sao Paulo)",
+	return hourlyPriceFromProducts(products)
 }

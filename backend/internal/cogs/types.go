@@ -11,7 +11,19 @@ type NodeInfo struct {
 	ClusterName  string
 	InstanceType string
 	Region       string
-	HourlyCost   CostValue
+	Zone         string
+	// Cloud is the cloud whose public prices cover the node ("aws", "azure",
+	// "gcp"), or "" when none do.
+	Cloud string
+	// Capacity is how the node's compute is bought: "on-demand", "spot", or
+	// "fargate"; "" when no price covers the node.
+	Capacity string
+	// HourlyCost is the node's price in USD per hour. It means nothing unless
+	// Priced is set: a node without a price is not a node that costs nothing.
+	HourlyCost CostValue
+	Priced     bool
+	// PricingIssue says why an unpriced node has no price.
+	PricingIssue string
 	CPUCapacity  int64 // millicores
 	MemCapacity  int64 // bytes
 	CPUAlloc     int64 // millicores pods can request (node allocatable)
@@ -32,19 +44,23 @@ type PodInfo struct {
 	MemoryRequest int64  // bytes
 	CPUUsage      int64  // millicores (for usage-based algorithms)
 	MemoryUsage   int64  // bytes (for usage-based algorithms)
-	FargateCPU    int64  // millicores AWS bills for, 0 if unknown or not on Fargate
-	FargateMemory int64  // bytes AWS bills for, 0 if unknown or not on Fargate
+	FargateCPU    int64  // millicores AWS provisioned on Fargate, 0 if unknown or not on Fargate
+	FargateMemory int64  // bytes AWS provisioned on Fargate, 0 if unknown or not on Fargate
 	Labels        map[string]string
 }
 
 // ClusterCost represents aggregated costs for a cluster
 type ClusterCost struct {
-	ClusterName    string
+	ClusterName string
+	// TotalCost is the hourly cost of the cluster's priced nodes.
 	TotalCost      CostValue
 	IdleCost       CostValue // part of TotalCost not allocated to any pod
 	NamespaceCosts map[string]*NamespaceCost
 	NodeCount      int
-	PodCount       int
+	// UnpricedNodeCount counts nodes without a price. Their cost is unknown,
+	// so it is in no total and their pods are in no cost row.
+	UnpricedNodeCount int
+	PodCount          int // running pods on every node, priced or not
 }
 
 // NamespaceCost represents aggregated costs for a namespace

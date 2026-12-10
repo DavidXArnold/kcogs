@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
 import type { ClusterCost, NamespaceCost, NodeCost, WorkloadCost } from '../../types/cost';
+import { capacityLabels, cloudLabels, issueHint, issueLabels } from './pricingLabels';
 
 interface CostTableProps {
   clusters?: ClusterCost[];
@@ -172,6 +173,11 @@ function sortData<T>(data: T[], sortConfig: SortConfig): T[] {
     const aVal = (a as Record<string, unknown>)[sortConfig.key];
     const bVal = (b as Record<string, unknown>)[sortConfig.key];
 
+    // An unknown value (an unpriced node's cost) sorts last either way
+    const aMissing = aVal === null || aVal === undefined;
+    const bMissing = bVal === null || bVal === undefined;
+    if (aMissing || bMissing) return Number(aMissing) - Number(bMissing);
+
     let comparison = 0;
     if (typeof aVal === 'string' && typeof bVal === 'string') {
       comparison = aVal.localeCompare(bVal);
@@ -273,6 +279,13 @@ export const CostTable: React.FC<CostTableProps> = ({ clusters, namespaces, work
                 rowSpan={2}
               />
               <SortableHeader
+                label="Cloud"
+                sortKey="clouds"
+                currentSort={clusterSort}
+                onSort={(k) => handleSort(setClusterSort, clusterSort, k, () => setClusterPage(1))}
+                rowSpan={2}
+              />
+              <SortableHeader
                 label="Nodes"
                 sortKey="nodeCount"
                 currentSort={clusterSort}
@@ -310,7 +323,20 @@ export const CostTable: React.FC<CostTableProps> = ({ clusters, namespaces, work
             {paginatedClusters.map((cluster) => (
               <tr key={cluster.name}>
                 <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{cluster.name}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 text-right">{cluster.nodeCount}</td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                  {(cluster.clouds ?? []).map((cloud) => cloudLabels[cloud]).join(', ')}
+                </td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 text-right">
+                  {cluster.nodeCount}
+                  {cluster.unpricedNodeCount > 0 && (
+                    <span
+                      className="ml-1 text-amber-600"
+                      title="Nodes without a price are left out of the cluster's cost"
+                    >
+                      ({cluster.unpricedNodeCount} unpriced)
+                    </span>
+                  )}
+                </td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 text-right">
                   {cluster.namespaceCount}
                 </td>
@@ -368,6 +394,20 @@ export const CostTable: React.FC<CostTableProps> = ({ clusters, namespaces, work
                 rowSpan={2}
               />
               <SortableHeader
+                label="Capacity"
+                sortKey="capacity"
+                currentSort={nodeSort}
+                onSort={(k) => handleSort(setNodeSort, nodeSort, k, () => setNodePage(1))}
+                rowSpan={2}
+              />
+              <SortableHeader
+                label="Cloud"
+                sortKey="cloud"
+                currentSort={nodeSort}
+                onSort={(k) => handleSort(setNodeSort, nodeSort, k, () => setNodePage(1))}
+                rowSpan={2}
+              />
+              <SortableHeader
                 label="Region"
                 sortKey="region"
                 currentSort={nodeSort}
@@ -414,19 +454,45 @@ export const CostTable: React.FC<CostTableProps> = ({ clusters, namespaces, work
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{node.cluster}</td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{node.name}</td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{node.instanceType}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{node.region}</td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                  {node.capacity === 'spot' ? (
+                    <span className="py-0.5 px-2 rounded-full text-xs bg-purple-100 text-purple-700">Spot</span>
+                  ) : node.capacity ? (
+                    capacityLabels[node.capacity]
+                  ) : (
+                    ''
+                  )}
+                </td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                  {node.cloud ? cloudLabels[node.cloud] : ''}
+                </td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500" title={node.zone}>
+                  {node.region}
+                </td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 text-right">{node.cpuCapacity}</td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 text-right">{node.memCapacity}</td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 text-right">{node.podCount}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 text-right">
-                  {formatCost(node.hourlyCost)}
-                </td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 text-right">
-                  {formatCost(dailyCost(node.hourlyCost), 2)}
-                </td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 text-right">
-                  {formatCost(monthlyCost(node.hourlyCost), 2)}
-                </td>
+                {node.hourlyCost === null ? (
+                  <td
+                    colSpan={3}
+                    className="px-6 py-4 whitespace-nowrap text-sm text-amber-600 text-right"
+                    title={node.pricingIssue ? issueHint(node.pricingIssue, node.cloud) : undefined}
+                  >
+                    — {node.pricingIssue ? issueLabels[node.pricingIssue] : 'No price'}
+                  </td>
+                ) : (
+                  <>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 text-right">
+                      {formatCost(node.hourlyCost)}
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 text-right">
+                      {formatCost(dailyCost(node.hourlyCost), 2)}
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900 text-right">
+                      {formatCost(monthlyCost(node.hourlyCost), 2)}
+                    </td>
+                  </>
+                )}
               </tr>
             ))}
           </tbody>

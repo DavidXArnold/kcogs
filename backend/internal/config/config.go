@@ -4,17 +4,15 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
 // Config holds all application configuration
 type Config struct {
-	Server   ServerConfig   `yaml:"server"`
-	Clusters ClustersConfig `yaml:"clusters"`
-	Pricing  PricingConfig  `yaml:"pricing"`
-	Log      LogConfig      `yaml:"log"`
+	Server  ServerConfig  `yaml:"server"`
+	Pricing PricingConfig `yaml:"pricing"`
+	Log     LogConfig     `yaml:"log"`
 }
 
 // ServerConfig holds HTTP server settings
@@ -22,32 +20,14 @@ type ServerConfig struct {
 	Port int `yaml:"port"`
 }
 
-// ClustersConfig holds cluster discovery and connection settings
-type ClustersConfig struct {
-	AutoDiscover AutoDiscoverConfig `yaml:"autoDiscover"`
-	Manual       []ClusterConfig    `yaml:"manual"`
-}
-
-// AutoDiscoverConfig settings for automatic EKS cluster discovery
-type AutoDiscoverConfig struct {
-	Enabled bool     `yaml:"enabled"`
-	Regions []string `yaml:"regions"`
-}
-
-// ClusterConfig defines how to connect to a specific cluster
-type ClusterConfig struct {
-	Name           string `yaml:"name"`
-	Region         string `yaml:"region"`
-	KubeconfigPath string `yaml:"kubeconfigPath,omitempty"`
-	KubeconfigCtx  string `yaml:"kubeconfigContext,omitempty"`
-	EKSClusterName string `yaml:"eksClusterName,omitempty"`
-	RoleARN        string `yaml:"roleArn,omitempty"`
-}
-
-// PricingConfig holds AWS pricing settings
+// PricingConfig holds cloud pricing settings. AWS uses the SDK's default
+// credential chain (AWS_PROFILE and so on) and Azure needs no credentials.
 type PricingConfig struct {
-	RefreshIntervalMinutes int  `yaml:"refreshIntervalMinutes"`
-	CacheEnabled           bool `yaml:"cacheEnabled"`
+	RefreshIntervalMinutes int `yaml:"refreshIntervalMinutes"`
+	// GCPAPIKey reads GCP prices from the Cloud Billing Catalog. It needs
+	// only the Cloud Billing API enabled in its project. Prefer setting it
+	// with KCOGS_GCP_API_KEY over writing it in a config file.
+	GCPAPIKey string `yaml:"gcpApiKey"`
 }
 
 // LogConfig holds logging settings
@@ -61,15 +41,8 @@ func DefaultConfig() *Config {
 		Server: ServerConfig{
 			Port: 8080,
 		},
-		Clusters: ClustersConfig{
-			AutoDiscover: AutoDiscoverConfig{
-				Enabled: true,
-				Regions: []string{"us-east-1"},
-			},
-		},
 		Pricing: PricingConfig{
 			RefreshIntervalMinutes: 60,
-			CacheEnabled:           true,
 		},
 		Log: LogConfig{
 			Level: "info",
@@ -115,12 +88,8 @@ func (c *Config) loadFromEnv() {
 		c.Log.Level = level
 	}
 
-	if regions := os.Getenv("KCOGS_DISCOVER_REGIONS"); regions != "" {
-		c.Clusters.AutoDiscover.Regions = strings.Split(regions, ",")
-	}
-
-	if enabled := os.Getenv("KCOGS_AUTO_DISCOVER"); enabled != "" {
-		c.Clusters.AutoDiscover.Enabled = enabled == "true" || enabled == "1"
+	if key := os.Getenv("KCOGS_GCP_API_KEY"); key != "" {
+		c.Pricing.GCPAPIKey = key
 	}
 
 	if interval := os.Getenv("KCOGS_PRICING_REFRESH_MINUTES"); interval != "" {

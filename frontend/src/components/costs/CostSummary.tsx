@@ -7,6 +7,7 @@ interface CostSummaryProps {
   totalCount: number;
   countLabel: string;
   currency: string;
+  unpricedNodes?: number;
 }
 
 export const CostSummary: React.FC<CostSummaryProps> = ({
@@ -16,6 +17,7 @@ export const CostSummary: React.FC<CostSummaryProps> = ({
   totalCount,
   countLabel,
   currency,
+  unpricedNodes = 0,
 }) => {
   const formatCost = (cost: number, decimals: number = 2) => {
     return new Intl.NumberFormat('en-US', {
@@ -98,6 +100,11 @@ export const CostSummary: React.FC<CostSummaryProps> = ({
           </div>
         </div>
       </div>
+      {unpricedNodes > 0 && (
+        <p className="mt-2 text-sm text-amber-700">
+          Costs leave out {unpricedNodes} node{unpricedNodes === 1 ? '' : 's'} without a price.
+        </p>
+      )}
     </div>
   );
 };

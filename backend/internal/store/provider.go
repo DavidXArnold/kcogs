@@ -2,228 +2,232 @@ package store
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/cluster"
 	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/cogs"
 	"github.com/johnjeffers/infra-utilities/kcogs/backend/internal/pricing"
 )
 
-// DataProvider interface for fetching cluster data
-type DataProvider interface {
-	GetNodes(ctx context.Context, clusters []string) ([]cogs.NodeInfo, error)
-	GetPods(ctx context.Context, clusters []string, namespaces []string) ([]cogs.PodInfo, error)
-	// RecalculateFargateCosts updates Fargate node costs from the size AWS bills for each pod
-	RecalculateFargateCosts(ctx context.Context, nodes []cogs.NodeInfo, pods []cogs.PodInfo) []cogs.NodeInfo
+// Snapshot is the priced nodes and running pods of a set of clusters.
+type Snapshot struct {
+	Nodes []cogs.NodeInfo
+	Pods  []cogs.PodInfo
 }
+
+// DataProvider reads cluster data for cost calculation
+type DataProvider interface {
+	// Snapshot reads the clusters' nodes and running pods in every namespace,
+	// with each node priced, or every connected cluster when clusters is
+	// empty. Pods are never filtered by namespace here: a node's cost is
+	// shared by all of its tenants.
+	Snapshot(ctx context.Context, clusters []string) (Snapshot, error)
+}
+
+// Pricer prices nodes; pricing.Service is one.
+type Pricer interface {
+	VMRate(ctx context.Context, vm pricing.VM) (float64, error)
+	FargateRates(ctx context.Context, region string) (pricing.FargateRates, error)
+}
+
+const (
+	// pricingWait bounds how long a request waits on prices. A lookup still
+	// running then (the first GCP catalog read, say) carries on, and its
+	// nodes are reported as pending until a later request.
+	pricingWait = 20 * time.Second
+	// pricingConcurrency bounds the price lookups one request runs at once.
+	pricingConcurrency = 8
+)
 
 // ClusterDataProvider implements DataProvider using the cluster manager
 type ClusterDataProvider struct {
-	manager        *cluster.Manager
-	pricingProvider pricing.Provider
+	manager *cluster.Manager
+	pricer  Pricer
+	// loggedFailures keys each cluster, cloud, and issue already logged, so
+	// a failure is logged once rather than on every refresh.
+	loggedFailures sync.Map
 }
 
 // NewClusterDataProvider creates a new cluster-backed data provider
-func NewClusterDataProvider(manager *cluster.Manager, pricingProvider pricing.Provider) *ClusterDataProvider {
-	return &ClusterDataProvider{
-		manager:        manager,
-		pricingProvider: pricingProvider,
-	}
+func NewClusterDataProvider(manager *cluster.Manager, pricer Pricer) *ClusterDataProvider {
+	return &ClusterDataProvider{manager: manager, pricer: pricer}
 }
 
-// GetNodes fetches nodes from connected clusters and enriches with pricing
-func (p *ClusterDataProvider) GetNodes(ctx context.Context, clusters []string) ([]cogs.NodeInfo, error) {
-	allNodes, err := p.manager.GetAllNodes(ctx)
+// Snapshot reads the selected clusters and prices their nodes.
+func (p *ClusterDataProvider) Snapshot(ctx context.Context, clusters []string) (Snapshot, error) {
+	nodes, pods, err := p.manager.Read(ctx, clusters)
 	if err != nil {
-		return nil, err
+		return Snapshot{}, err
 	}
-
-	// Enrich nodes with pricing data
-	if p.pricingProvider != nil {
-		// Cache Fargate pricing by region to avoid repeated API calls
-		fargatePriceCache := make(map[string]*pricing.FargatePricing)
-
-		for i := range allNodes {
-			node := &allNodes[i]
-			if node.Region == "" {
-				continue
-			}
-
-			if node.IsFargate {
-				// Get Fargate pricing for this region
-				fargatePricing, ok := fargatePriceCache[node.Region]
-				if !ok {
-					var err error
-					fargatePricing, err = p.pricingProvider.GetFargatePricing(ctx, node.Region)
-					if err != nil {
-						slog.Warn("failed to get Fargate pricing",
-							"node", node.Name,
-							"region", node.Region,
-							"error", err)
-						continue
-					}
-					fargatePriceCache[node.Region] = fargatePricing
-				}
-
-				// Calculate Fargate cost based on CPU and memory capacity
-				// CPU: millicores -> vCPU (divide by 1000)
-				// Memory: bytes -> GB (divide by 1024^3)
-				cpuVCPU := float64(node.CPUCapacity) / 1000.0
-				memGB := float64(node.MemCapacity) / (1024.0 * 1024.0 * 1024.0)
-
-				cpuCost := cogs.CostValue(cpuVCPU) * fargatePricing.CPUPerHour
-				memCost := cogs.CostValue(memGB) * fargatePricing.MemoryPerHour
-				node.HourlyCost = cpuCost + memCost
-			} else if node.InstanceType != "" {
-				// EC2 node - get instance pricing
-				price, err := p.pricingProvider.GetEC2Price(ctx, node.Region, node.InstanceType)
-				if err != nil {
-					slog.Warn("failed to get pricing for node",
-						"node", node.Name,
-						"instanceType", node.InstanceType,
-						"region", node.Region,
-						"error", err)
-				} else {
-					node.HourlyCost = price
-				}
-			}
-		}
-	}
-
-	if len(clusters) == 0 {
-		return allNodes, nil
-	}
-
-	clusterSet := make(map[string]bool)
-	for _, c := range clusters {
-		clusterSet[c] = true
-	}
-
-	var filtered []cogs.NodeInfo
-	for _, n := range allNodes {
-		if clusterSet[n.ClusterName] {
-			filtered = append(filtered, n)
-		}
-	}
-	return filtered, nil
+	priceNodes(ctx, p.pricer, nodes, pods, p.logFailure)
+	return Snapshot{Nodes: nodes, Pods: pods}, nil
 }
 
-// GetPods fetches pods from connected clusters
-func (p *ClusterDataProvider) GetPods(ctx context.Context, clusters []string, namespaces []string) ([]cogs.PodInfo, error) {
-	allPods, err := p.manager.GetAllPods(ctx, namespaces)
-	if err != nil {
-		return nil, err
+// logFailure logs a pricing failure's detail once per cluster, cloud, and
+// issue. A price still loading or a node no price covers is not a failure.
+func (p *ClusterDataProvider) logFailure(node *cogs.NodeInfo, err error) {
+	issue := pricing.IssueOf(err)
+	if issue == pricing.IssuePending {
+		return
 	}
-
-	if len(clusters) == 0 {
-		return allPods, nil
+	key := strings.Join([]string{node.ClusterName, node.Cloud, string(issue)}, "\x00")
+	if _, logged := p.loggedFailures.LoadOrStore(key, struct{}{}); logged {
+		return
 	}
-
-	clusterSet := make(map[string]bool)
-	for _, c := range clusters {
-		clusterSet[c] = true
-	}
-
-	var filtered []cogs.PodInfo
-	for _, pod := range allPods {
-		if clusterSet[pod.ClusterName] {
-			filtered = append(filtered, pod)
-		}
-	}
-	return filtered, nil
+	slog.Warn("node pricing failed",
+		"cluster", node.ClusterName, "cloud", node.Cloud, "issue", issue,
+		"node", node.Name, "instanceType", node.InstanceType, "region", node.Region, "error", err)
 }
 
-// RecalculateFargateCosts updates Fargate node costs from the size AWS bills for each pod
-func (p *ClusterDataProvider) RecalculateFargateCosts(ctx context.Context, nodes []cogs.NodeInfo, pods []cogs.PodInfo) []cogs.NodeInfo {
-	if p.pricingProvider == nil {
-		return nodes
-	}
+// priceNodes sets each node's price, or the issue that left it unpriced. It
+// looks up each distinct VM and Fargate region once, a few at a time, and
+// waits at most pricingWait for them.
+func priceNodes(ctx context.Context, pricer Pricer, nodes []cogs.NodeInfo, pods []cogs.PodInfo, logFailure func(*cogs.NodeInfo, error)) {
+	ctx, cancel := context.WithTimeout(ctx, pricingWait)
+	defer cancel()
 
-	// Build map of billed pod resources by node
-	type nodeResources struct {
-		cpuMillicores int64
-		memoryBytes   int64
-		usedRequests  bool // a pod's billed size was unknown, so its requests were used
-	}
-	podResourcesByNode := make(map[string]*nodeResources)
-
-	for _, pod := range pods {
-		key := pod.ClusterName + "/" + pod.NodeName
-		if _, ok := podResourcesByNode[key]; !ok {
-			podResourcesByNode[key] = &nodeResources{}
-		}
-		resources := podResourcesByNode[key]
-		if pod.FargateCPU > 0 && pod.FargateMemory > 0 {
-			resources.cpuMillicores += pod.FargateCPU
-			resources.memoryBytes += pod.FargateMemory
-		} else {
-			resources.cpuMillicores += pod.CPURequest
-			resources.memoryBytes += pod.MemoryRequest
-			resources.usedRequests = true
+	billed := fargateBilledSizes(pods)
+	vms := make(map[pricing.VM]*lookup[float64])
+	fargate := make(map[string]*lookup[pricing.FargateRates])
+	for i := range nodes {
+		node := &nodes[i]
+		switch {
+		case node.Cloud == "":
+		case node.IsFargate:
+			if node.Region != "" {
+				fargate[node.Region] = &lookup[pricing.FargateRates]{}
+			}
+		case node.Region != "" && node.InstanceType != "":
+			vms[nodeVM(node)] = &lookup[float64]{}
 		}
 	}
 
-	// Cache Fargate pricing by region
-	fargatePriceCache := make(map[string]*pricing.FargatePricing)
+	limit := make(chan struct{}, pricingConcurrency)
+	var wg sync.WaitGroup
+	for vm, result := range vms {
+		wg.Go(func() {
+			limit <- struct{}{}
+			defer func() { <-limit }()
+			result.value, result.err = pricer.VMRate(ctx, vm)
+		})
+	}
+	for region, result := range fargate {
+		wg.Go(func() {
+			limit <- struct{}{}
+			defer func() { <-limit }()
+			result.value, result.err = pricer.FargateRates(ctx, region)
+		})
+	}
+	wg.Wait()
 
-	// Update Fargate node costs
-	result := make([]cogs.NodeInfo, len(nodes))
-	copy(result, nodes)
-
-	for i := range result {
-		node := &result[i]
-		if !node.IsFargate || node.Region == "" {
+	for i := range nodes {
+		node := &nodes[i]
+		var err error
+		switch {
+		case node.Cloud == "":
+			node.PricingIssue = string(pricing.IssueUnsupported)
 			continue
+		case node.Region == "":
+			err = errors.Join(pricing.ErrRateMissing, errors.New("the node has no region label"))
+		case node.IsFargate:
+			err = priceFargateNode(node, billed[nodeKey(node.ClusterName, node.Name)], fargate[node.Region])
+		case node.InstanceType == "":
+			err = errors.Join(pricing.ErrRateMissing, errors.New("the node has no instance-type label"))
+		default:
+			result := vms[nodeVM(node)]
+			node.HourlyCost, err = cogs.CostValue(result.value), result.err
 		}
-
-		// Get pod resources for this node
-		key := node.ClusterName + "/" + node.Name
-		resources, ok := podResourcesByNode[key]
-		if !ok {
-			// No pods on this node
+		if err != nil {
 			node.HourlyCost = 0
-			node.CPUCapacity = 0
-			node.MemCapacity = 0
+			node.PricingIssue = string(pricing.IssueOf(err))
+			logFailure(node, err)
 			continue
 		}
-
-		// Get Fargate pricing for this region
-		fargatePricing, ok := fargatePriceCache[node.Region]
-		if !ok {
-			var err error
-			fargatePricing, err = p.pricingProvider.GetFargatePricing(ctx, node.Region)
-			if err != nil {
-				slog.Warn("failed to get Fargate pricing",
-					"node", node.Name,
-					"region", node.Region,
-					"error", err)
-				continue
-			}
-			fargatePriceCache[node.Region] = fargatePricing
-		}
-
-		if resources.usedRequests {
-			slog.Warn("Fargate pod has no CapacityProvisioned annotation, costing it from requests",
-				"node", node.Name)
-		}
-
-		// Show the billed size, since the size Kubernetes reports for the node is unrelated
-		node.CPUCapacity = resources.cpuMillicores
-		node.MemCapacity = resources.memoryBytes
-
-		// Calculate cost from the billed size
-		cpuVCPU := float64(resources.cpuMillicores) / 1000.0
-		memGB := float64(resources.memoryBytes) / (1024.0 * 1024.0 * 1024.0)
-
-		cpuCost := cogs.CostValue(cpuVCPU) * fargatePricing.CPUPerHour
-		memCost := cogs.CostValue(memGB) * fargatePricing.MemoryPerHour
-		node.HourlyCost = cpuCost + memCost
+		node.Priced = true
 	}
-
-	return result
 }
 
-// MemoryStore is an in-memory implementation of DataProvider
+type lookup[T any] struct {
+	value T
+	err   error
+}
+
+// nodeVM is the VM a list-priced node runs on, which is also its price key.
+// Only AWS Spot prices vary by availability zone, so every other VM leaves
+// the zone out and identical nodes in different zones share one lookup.
+func nodeVM(node *cogs.NodeInfo) pricing.VM {
+	vm := pricing.VM{
+		Cloud:        pricing.Cloud(node.Cloud),
+		Region:       node.Region,
+		InstanceType: node.InstanceType,
+		Spot:         node.Capacity == string(pricing.CapacitySpot),
+	}
+	if vm.Spot && vm.Cloud == pricing.CloudAWS {
+		vm.Zone = node.Zone
+	}
+	return vm
+}
+
+// billedSize is the CPU and memory AWS bills a Fargate node's pods for.
+type billedSize struct {
+	cpuMillicores int64
+	memoryBytes   int64
+	hasPods       bool
+}
+
+// fargateBilledSizes adds up, per node, the size each pod was provisioned
+// at, or its requests when EKS has not annotated it.
+func fargateBilledSizes(pods []cogs.PodInfo) map[string]billedSize {
+	sizes := make(map[string]billedSize)
+	for _, pod := range pods {
+		key := nodeKey(pod.ClusterName, pod.NodeName)
+		size := sizes[key]
+		size.hasPods = true
+		if pod.FargateCPU > 0 && pod.FargateMemory > 0 {
+			size.cpuMillicores += pod.FargateCPU
+			size.memoryBytes += pod.FargateMemory
+		} else {
+			size.cpuMillicores += pod.CPURequest
+			size.memoryBytes += pod.MemoryRequest
+		}
+		sizes[key] = size
+	}
+	return sizes
+}
+
+// priceFargateNode prices a Fargate node from the size billed for its pods,
+// and shows that size as the node's capacity, since the size Kubernetes
+// reports for the node is not what AWS bills. A node without running pods
+// costs nothing; one whose pods have no size has no price.
+func priceFargateNode(node *cogs.NodeInfo, size billedSize, rates *lookup[pricing.FargateRates]) error {
+	if !size.hasPods {
+		node.HourlyCost, node.CPUCapacity, node.MemCapacity = 0, 0, 0
+		return nil
+	}
+	if size.cpuMillicores <= 0 || size.memoryBytes <= 0 {
+		return errors.Join(pricing.ErrRateMissing, errors.New("the Fargate pod has no provisioned size or requests"))
+	}
+	if rates.err != nil {
+		return rates.err
+	}
+	node.CPUCapacity, node.MemCapacity = size.cpuMillicores, size.memoryBytes
+	node.CPUAlloc, node.MemAlloc = size.cpuMillicores, size.memoryBytes
+	cpu := rates.value.CPU * float64(size.cpuMillicores) / 1000
+	memory := rates.value.Memory * float64(size.memoryBytes) / (1 << 30)
+	node.HourlyCost = cogs.CostValue(cpu + memory)
+	return nil
+}
+
+func nodeKey(clusterName, nodeName string) string {
+	return clusterName + "/" + nodeName
+}
+
+// MemoryStore is an in-memory implementation of DataProvider whose nodes are
+// already priced.
 type MemoryStore struct {
 	nodes []cogs.NodeInfo
 	pods  []cogs.PodInfo
@@ -244,53 +248,25 @@ func (s *MemoryStore) SetPods(pods []cogs.PodInfo) {
 	s.pods = pods
 }
 
-// GetNodes returns nodes, optionally filtered by cluster names
-func (s *MemoryStore) GetNodes(ctx context.Context, clusters []string) ([]cogs.NodeInfo, error) {
+// Snapshot returns the stored nodes and pods, optionally filtered by cluster
+func (s *MemoryStore) Snapshot(_ context.Context, clusters []string) (Snapshot, error) {
 	if len(clusters) == 0 {
-		return s.nodes, nil
+		return Snapshot{Nodes: s.nodes, Pods: s.pods}, nil
 	}
-
-	clusterSet := make(map[string]bool)
+	clusterSet := make(map[string]bool, len(clusters))
 	for _, c := range clusters {
 		clusterSet[c] = true
 	}
-
-	var result []cogs.NodeInfo
+	var result Snapshot
 	for _, n := range s.nodes {
 		if clusterSet[n.ClusterName] {
-			result = append(result, n)
+			result.Nodes = append(result.Nodes, n)
 		}
 	}
-	return result, nil
-}
-
-// GetPods returns pods, optionally filtered by cluster and namespace
-func (s *MemoryStore) GetPods(ctx context.Context, clusters []string, namespaces []string) ([]cogs.PodInfo, error) {
-	var result []cogs.PodInfo
-
-	clusterSet := make(map[string]bool)
-	for _, c := range clusters {
-		clusterSet[c] = true
-	}
-
-	nsSet := make(map[string]bool)
-	for _, ns := range namespaces {
-		nsSet[ns] = true
-	}
-
 	for _, p := range s.pods {
-		if len(clusters) > 0 && !clusterSet[p.ClusterName] {
-			continue
+		if clusterSet[p.ClusterName] {
+			result.Pods = append(result.Pods, p)
 		}
-		if len(namespaces) > 0 && !nsSet[p.Namespace] {
-			continue
-		}
-		result = append(result, p)
 	}
 	return result, nil
-}
-
-// RecalculateFargateCosts is a no-op for MemoryStore
-func (s *MemoryStore) RecalculateFargateCosts(ctx context.Context, nodes []cogs.NodeInfo, pods []cogs.PodInfo) []cogs.NodeInfo {
-	return nodes
 }

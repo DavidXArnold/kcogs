@@ -1,6 +1,7 @@
 export interface CostResponse {
   timestamp: string;
   algorithm: AlgorithmMeta;
+  // Hourly cost of every priced node; unpriced nodes are in no total
   totalCost: number;
   currency: string;
   clusters?: ClusterCost[];
@@ -8,7 +9,32 @@ export interface CostResponse {
   workloads?: WorkloadCost[];
   nodes?: NodeCost[];
   pods?: PodCost[];
+  unpricedNodes: number;
+  pricingIssues?: PricingIssueSummary[];
+  // Set while a price list is still loading; ask again shortly
+  pricingPending?: boolean;
   filters: AppliedFilters;
+}
+
+export type CloudId = 'aws' | 'azure' | 'gcp';
+
+export type CapacityType = 'on-demand' | 'spot' | 'fargate';
+
+export type PricingIssue =
+  | 'unsupported'
+  | 'unconfigured'
+  | 'credentials'
+  | 'access-denied'
+  | 'rate-missing'
+  | 'request-failed'
+  | 'pending';
+
+// A cluster's nodes on one cloud that have no price for the same reason
+export interface PricingIssueSummary {
+  cluster: string;
+  cloud?: CloudId;
+  issue: PricingIssue;
+  nodeCount: number;
 }
 
 export interface AlgorithmMeta {
@@ -20,8 +46,11 @@ export interface AlgorithmMeta {
 export interface ClusterCost {
   name: string;
   region: string;
+  clouds?: CloudId[];
   totalCost: number;
+  idleCost: number;
   nodeCount: number;
+  unpricedNodeCount: number;
   podCount: number;
   namespaceCount: number;
 }
@@ -61,7 +90,12 @@ export interface NodeCost {
   name: string;
   instanceType: string;
   region: string;
-  hourlyCost: number;
+  zone?: string;
+  cloud?: CloudId;
+  capacity?: CapacityType;
+  // null when the node has no price, which is not the same as costing nothing
+  hourlyCost: number | null;
+  pricingIssue?: PricingIssue;
   podCount: number;
   cpuCapacity: string;
   memCapacity: string;

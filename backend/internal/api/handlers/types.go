@@ -8,8 +8,10 @@ import (
 
 // CostResponse is the standard response for cost queries
 type CostResponse struct {
-	Timestamp  time.Time          `json:"timestamp"`
-	Algorithm  AlgorithmMeta      `json:"algorithm"`
+	Timestamp time.Time     `json:"timestamp"`
+	Algorithm AlgorithmMeta `json:"algorithm"`
+	// TotalCost is the hourly cost of every priced node in the selected
+	// clusters; unpriced nodes are in no total.
 	TotalCost  float64            `json:"totalCost"`
 	Currency   string             `json:"currency"`
 	Clusters   []ClusterCostDTO   `json:"clusters,omitempty"`
@@ -17,7 +19,22 @@ type CostResponse struct {
 	Workloads  []WorkloadCostDTO  `json:"workloads,omitempty"`
 	Nodes      []NodeCostDTO      `json:"nodes,omitempty"`
 	Pods       []PodCostDTO       `json:"pods,omitempty"`
-	Filters    AppliedFilters     `json:"filters"`
+	// UnpricedNodes counts nodes without a price, and PricingIssues says why.
+	UnpricedNodes int               `json:"unpricedNodes"`
+	PricingIssues []PricingIssueDTO `json:"pricingIssues,omitempty"`
+	// PricingPending is set while a price list is still loading; ask again
+	// shortly for those nodes' prices.
+	PricingPending bool           `json:"pricingPending,omitempty"`
+	Filters        AppliedFilters `json:"filters"`
+}
+
+// PricingIssueDTO counts a cluster's nodes on one cloud that have no price
+// for the same reason.
+type PricingIssueDTO struct {
+	Cluster   string `json:"cluster"`
+	Cloud     string `json:"cloud,omitempty"`
+	Issue     string `json:"issue"`
+	NodeCount int    `json:"nodeCount"`
 }
 
 // AlgorithmMeta holds metadata about the algorithm used
@@ -29,12 +46,15 @@ type AlgorithmMeta struct {
 
 // ClusterCostDTO represents cluster cost data for API responses
 type ClusterCostDTO struct {
-	Name           string  `json:"name"`
-	Region         string  `json:"region"`
-	TotalCost      float64 `json:"totalCost"`
-	NodeCount      int     `json:"nodeCount"`
-	PodCount       int     `json:"podCount"`
-	NamespaceCount int     `json:"namespaceCount"`
+	Name              string   `json:"name"`
+	Region            string   `json:"region"`
+	Clouds            []string `json:"clouds,omitempty"`
+	TotalCost         float64  `json:"totalCost"`
+	IdleCost          float64  `json:"idleCost"`
+	NodeCount         int      `json:"nodeCount"`
+	UnpricedNodeCount int      `json:"unpricedNodeCount"`
+	PodCount          int      `json:"podCount"`
+	NamespaceCount    int      `json:"namespaceCount"`
 }
 
 // NamespaceCostDTO represents namespace cost data for API responses
@@ -72,16 +92,22 @@ type PodCostDTO struct {
 
 // NodeCostDTO represents node cost data for API responses
 type NodeCostDTO struct {
-	Cluster         string  `json:"cluster"`
-	Name            string  `json:"name"`
-	InstanceType    string  `json:"instanceType"`
-	Region          string  `json:"region"`
-	HourlyCost      float64 `json:"hourlyCost"`
-	PodCount        int     `json:"podCount"`
-	CPUCapacity     string  `json:"cpuCapacity"`
-	MemCapacity     string  `json:"memCapacity"`
-	CPUCapacityRaw  int64   `json:"cpuCapacityRaw"`  // millicores for sorting
-	MemCapacityRaw  int64   `json:"memCapacityRaw"`  // bytes for sorting
+	Cluster      string `json:"cluster"`
+	Name         string `json:"name"`
+	InstanceType string `json:"instanceType"`
+	Region       string `json:"region"`
+	Zone         string `json:"zone,omitempty"`
+	Cloud        string `json:"cloud,omitempty"`
+	Capacity     string `json:"capacity,omitempty"`
+	// HourlyCost is null for a node without a price, which is not a node
+	// that costs nothing; PricingIssue says why.
+	HourlyCost     *float64 `json:"hourlyCost"`
+	PricingIssue   string   `json:"pricingIssue,omitempty"`
+	PodCount       int      `json:"podCount"`
+	CPUCapacity    string   `json:"cpuCapacity"`
+	MemCapacity    string   `json:"memCapacity"`
+	CPUCapacityRaw int64    `json:"cpuCapacityRaw"` // millicores for sorting
+	MemCapacityRaw int64    `json:"memCapacityRaw"` // bytes for sorting
 }
 
 // AppliedFilters shows which filters were applied

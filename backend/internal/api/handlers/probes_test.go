@@ -1,0 +1,70 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+type fakeClusters map[string]error
+
+func (f fakeClusters) Answers(_ context.Context, name string) error {
+	err, ok := f[name]
+	if !ok {
+		return errors.New("not connected")
+	}
+	return err
+}
+
+func probe(t *testing.T, handler http.HandlerFunc) int {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	handler(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	return rec.Code
+}
+
+func TestHealthzIsAlwaysOK(t *testing.T) {
+	h := NewProbesHandler(fakeClusters{}, "in-cluster", make(chan struct{}))
+	require.Equal(t, http.StatusOK, probe(t, h.Healthz))
+}
+
+func TestReadyzWaitsForPrices(t *testing.T) {
+	loaded := make(chan struct{})
+	h := NewProbesHandler(fakeClusters{}, "", loaded)
+	require.Equal(t, http.StatusServiceUnavailable, probe(t, h.Readyz))
+	close(loaded)
+	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
+}
+
+func TestReadyzWaitsForTheRequiredCluster(t *testing.T) {
+	loaded := make(chan struct{})
+	close(loaded)
+	clusters := fakeClusters{"in-cluster": errors.New("connection refused"), "remote": nil}
+	h := NewProbesHandler(clusters, "in-cluster", loaded)
+	require.Equal(t, http.StatusServiceUnavailable, probe(t, h.Readyz))
+	clusters["in-cluster"] = nil
+	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
+}
+
+func TestReadyzIgnoresClustersWhenNoneIsRequired(t *testing.T) {
+	loaded := make(chan struct{})
+	close(loaded)
+	h := NewProbesHandler(fakeClusters{"remote": errors.New("down")}, "", loaded)
+	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
+}
+
+func TestClusterChangesCanBeTurnedOff(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+
+	rec := httptest.NewRecorder()
+	RequireClusterChanges(false)(next).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/kubeconfig", nil))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = httptest.NewRecorder()
+	RequireClusterChanges(true)(next).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/kubeconfig", nil))
+	require.Equal(t, http.StatusNoContent, rec.Code)
+}

@@ -22,8 +22,8 @@ type Server struct {
 }
 
 // NewServer creates a new API server
-func NewServer(cfg *config.Config, calculator *cogs.Calculator, dataProvider store.DataProvider, clusterManager *cluster.Manager, logger *slog.Logger) *Server {
-	router := NewRouter(calculator, dataProvider, clusterManager)
+func NewServer(cfg *config.Config, calculator *cogs.Calculator, dataProvider store.DataProvider, clusterManager *cluster.Manager, options RouterOptions, logger *slog.Logger) *Server {
+	router := NewRouter(calculator, dataProvider, clusterManager, options)
 
 	return &Server{
 		server: &http.Server{

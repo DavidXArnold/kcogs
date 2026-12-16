@@ -18,3 +18,12 @@ export interface ClusterInfo {
 export interface ClustersResponse {
   clusters: ClusterInfo[];
 }
+
+// How this kcogs is set up, from GET /api/v1/config
+export interface SettingsResponse {
+  version: string;
+  // kcogs reads the cluster it runs in
+  inCluster: boolean;
+  // The UI may upload kubeconfigs and connect, disconnect, or remove clusters
+  allowClusterChanges: boolean;
+}

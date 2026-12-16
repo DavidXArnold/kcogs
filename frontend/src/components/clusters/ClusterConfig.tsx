@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { clusterApi } from '../../services/api';
-import type { ClusterInfo, ContextInfo } from '../../types/cluster';
+import type { ClusterInfo, ContextInfo, SettingsResponse } from '../../types/cluster';
 import { AlgorithmSelector } from '../filters/AlgorithmSelector';
 
 interface ClusterConfigProps {
@@ -24,6 +24,7 @@ export const ClusterConfig: React.FC<ClusterConfigProps> = ({
   const [togglingCluster, setTogglingCluster] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -32,7 +33,12 @@ export const ClusterConfig: React.FC<ClusterConfigProps> = ({
 
   const loadConfig = async () => {
     try {
-      const [kubeconfigRes, clustersRes] = await Promise.all([clusterApi.getKubeconfig(), clusterApi.getClusters()]);
+      const [settingsRes, kubeconfigRes, clustersRes] = await Promise.all([
+        clusterApi.getSettings(),
+        clusterApi.getKubeconfig(),
+        clusterApi.getClusters(),
+      ]);
+      setSettings(settingsRes);
       setContexts(kubeconfigRes.contexts || []);
       setConnectedClusters(clustersRes.clusters || []);
     } catch (err) {
@@ -200,7 +206,29 @@ export const ClusterConfig: React.FC<ClusterConfigProps> = ({
           <input ref={fileInputRef} type="file" multiple onChange={handleFileSelect} className="hidden" />
 
           {/* Clusters */}
-          {contexts.length > 0 ? (
+          {settings && !settings.allowClusterChanges ? (
+            // Clusters come from configuration and can't be changed here
+            connectedClusters.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {[...connectedClusters]
+                  .sort((a, b) => a.name.localeCompare(b.name))
+                  .map((c) => (
+                    <span
+                      key={c.name}
+                      title={c.context === c.name ? undefined : c.context}
+                      className="inline-flex items-center px-3 py-1.5 rounded-full text-sm font-medium bg-green-100 text-green-800"
+                    >
+                      <span className="w-2 h-2 rounded-full mr-2 bg-green-500"></span>
+                      {c.name}
+                    </span>
+                  ))}
+              </div>
+            ) : (
+              <p className="text-sm text-gray-500">
+                No cluster is connected. Check the kcogs logs: clusters come from its configuration, not from this page.
+              </p>
+            )
+          ) : contexts.length > 0 ? (
             <div className="flex items-start justify-between gap-4">
               <div className="flex flex-wrap gap-2 flex-1">
                 {contexts.map((ctx) => {

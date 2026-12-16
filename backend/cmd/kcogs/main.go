@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -22,52 +24,58 @@ import (
 var version = "dev"
 
 func main() {
-	configPath := flag.String("config", "", "Path to config file")
-	inCluster := flag.Bool("in-cluster", false, "Read the cluster kcogs runs in (same as KCOGS_IN_CLUSTER=true)")
-	flag.Parse()
-
-	// Load config
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		slog.Error("failed to load config", "error", err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+		slog.Error("kcogs failed", "error", err)
 		os.Exit(1)
 	}
+}
 
-	// Setup logger
-	var level slog.Level
-	if err := level.UnmarshalText([]byte(cfg.Log.Level)); err != nil {
-		level = slog.LevelInfo
+// shutdownTimeout bounds waiting for requests in flight when kcogs stops.
+const shutdownTimeout = 30 * time.Second
+
+// run starts kcogs with the given command-line arguments and logs to logOut.
+// It serves until ctx is done, then shuts down gracefully.
+func run(ctx context.Context, args []string, logOut io.Writer) error {
+	flags := flag.NewFlagSet("kcogs", flag.ContinueOnError)
+	configPath := flags.String("config", "", "Path to config file")
+	inCluster := flags.Bool("in-cluster", false, "Read the cluster kcogs runs in (same as KCOGS_IN_CLUSTER=true)")
+	if err := flags.Parse(args); err != nil {
+		return err
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: level,
-	}))
-	slog.SetDefault(logger)
 
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("loading config: %w", err)
+	}
 	if *inCluster {
 		cfg.Clusters.InCluster = true
 	}
 
-	// Setup algorithm registry
+	// Validate has checked the level, so it always parses
+	var level slog.Level
+	_ = level.UnmarshalText([]byte(cfg.Log.Level))
+	logger := slog.New(slog.NewJSONHandler(logOut, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(logger)
+
 	registry := cogs.NewRegistry()
 	for _, algorithm := range []cogs.Algorithm{
 		&algorithms.RequestBasedAlgorithm{},
 		&algorithms.CapacityBasedAlgorithm{},
 	} {
 		if err := registry.Register(algorithm); err != nil {
-			logger.Error("failed to register algorithm", "error", err)
-			os.Exit(1)
+			return fmt.Errorf("registering algorithm: %w", err)
 		}
 	}
-
-	// Create calculator
 	calculator := cogs.NewCalculator(registry)
 
-	// Create cluster manager, and connect the clusters configuration names
+	// Connect the clusters the configuration names
 	clusterManager := cluster.NewManager()
 	connectConfiguredClusters(cfg.Clusters, clusterManager, logger)
 
-	// Create the pricing service. Credentials are loaded on first use, so a
-	// cluster on one cloud needs no credentials for the others.
+	// Credentials are loaded on first use, so a cluster on one cloud needs no
+	// credentials for the others.
 	pricingService := pricing.NewService(pricing.Options{
 		CacheTTL:  time.Duration(cfg.Pricing.RefreshIntervalMinutes) * time.Minute,
 		GCPAPIKey: cfg.Pricing.GCPAPIKey,
@@ -77,10 +85,7 @@ func main() {
 		logger.Info("GCP pricing is off; set KCOGS_GCP_API_KEY to price GKE nodes")
 	}
 
-	// Create cluster-backed data provider
 	dataProvider := store.NewClusterDataProvider(clusterManager, pricingService)
-
-	// Create and start server
 	server := api.NewServer(cfg, calculator, dataProvider, clusterManager, api.RouterOptions{
 		Version:             version,
 		InCluster:           cfg.Clusters.InCluster,
@@ -89,29 +94,25 @@ func main() {
 		PricesLoaded:        pricingService.Preloaded(),
 	}, logger)
 
-	// Graceful shutdown
-	done := make(chan os.Signal, 1)
-	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		if err := server.Start(); err != nil {
-			logger.Error("server error", "error", err)
-		}
-	}()
-
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Start() }()
 	logger.Info("kcogs started", "version", version, "port", cfg.Server.Port,
 		"inCluster", cfg.Clusters.InCluster, "allowClusterChanges", cfg.Clusters.ChangesAllowed())
 
-	<-done
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := server.Shutdown(ctx); err != nil {
-		logger.Error("shutdown error", "error", err)
+	select {
+	case err := <-serveErr:
+		// The server stopped on its own, such as when the port is taken
+		return fmt.Errorf("serving: %w", err)
+	case <-ctx.Done():
 	}
 
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutting down: %w", err)
+	}
 	logger.Info("kcogs stopped")
+	return nil
 }
 
 // clusterConnectTimeout bounds connecting the configured clusters at startup.

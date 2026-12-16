@@ -52,6 +52,10 @@ func NewClientFromRESTConfig(name, contextName string, restConfig *rest.Config) 
 // InClusterContext is the context shown for the cluster kcogs runs in.
 const InClusterContext = "in-cluster"
 
+// inClusterConfig reads the pod's service account. Tests replace it, since
+// the real one reads fixed paths under /var/run/secrets.
+var inClusterConfig = rest.InClusterConfig
+
 // Name returns the cluster name
 func (c *Client) Name() string {
 	return c.name
@@ -233,7 +237,7 @@ func (m *Manager) LoadKubeconfigFile(ctx context.Context, path string) ([]string
 // service account. The cluster is added without checking that it answers, so
 // a failure at startup is not permanent; Answers checks it later.
 func (m *Manager) AddInCluster(name string) error {
-	restConfig, err := rest.InClusterConfig()
+	restConfig, err := inClusterConfig()
 	if err != nil {
 		return fmt.Errorf("reading in-cluster config: %w", err)
 	}

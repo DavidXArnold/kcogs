@@ -1,0 +1,11 @@
+apiVersion: v2
+name: kcogs
+description: Cost of Goods Sold for Kubernetes. Prices the cluster's nodes and splits their cost among its pods, by namespace and workload.
+type: application
+# Both are set from the git tag when the chart is released.
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/johnjeffers/kcogs
+sources:
+  - https://github.com/johnjeffers/kcogs
+keywords: [kubernetes, cost, finops, cogs]

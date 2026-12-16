@@ -1,0 +1,127 @@
+# Default values for kcogs.
+
+image:
+  repository: ghcr.io/johnjeffers/kcogs
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# kcogs keeps nothing between requests, so more replicas only add capacity.
+replicaCount: 1
+
+serviceAccount:
+  create: true
+  # Defaults to the release's full name.
+  name: ""
+  # Cloud credentials for the pricing APIs, for example:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/kcogs   (IRSA)
+  # EKS Pod Identity needs no annotation; associate the role with this ServiceAccount.
+  annotations: {}
+
+rbac:
+  # Create the ClusterRole and ClusterRoleBinding that let kcogs read nodes,
+  # pods, and the controllers it rolls pods up to.
+  create: true
+  # Also read Argo Rollouts, so their pods roll up to the Rollout.
+  argoRollouts: true
+
+config:
+  # Name shown for this cluster in the UI and API. Defaults to "in-cluster".
+  clusterName: ""
+  # debug, info, warn, or error
+  logLevel: info
+  # How long a looked-up price is kept.
+  pricingRefreshMinutes: 60
+  # Let the UI upload kubeconfigs and connect, disconnect, or remove clusters.
+  # Off by default: anyone who can reach the UI could otherwise make kcogs use
+  # their credentials.
+  allowClusterChanges: false
+
+gcp:
+  # API key for GKE prices, read from a Secret you create:
+  #   kubectl -n kcogs create secret generic kcogs-gcp --from-literal=apiKey=...
+  apiKey:
+    existingSecret: ""
+    key: apiKey
+
+# Also price other clusters, from a kubeconfig in a Secret you create:
+#   kubectl -n kcogs create secret generic kcogs-kubeconfig --from-file=kubeconfig=./kubeconfig
+# Contexts must use token or client-certificate credentials; exec plugins such
+# as `aws eks get-token` aren't in the image.
+kubeconfig:
+  existingSecret: ""
+  key: kubeconfig
+
+# Extra environment variables for the kcogs container.
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+# The UI and API have no login of their own. Before exposing them with an
+# Ingress or HTTPRoute, put an authenticating proxy in front.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: kcogs.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: kcogs-tls
+  #    hosts: [kcogs.example.com]
+
+# Gateway API HTTPRoute.
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []
+  #  - name: my-gateway
+  #    namespace: gateway-system
+  hostnames: []
+  #  - kcogs.example.com
+
+resources:
+  requests:
+    cpu: 50m
+    # The GCP price list is about 45 MB in memory once loaded.
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 10
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 20
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

@@ -1,0 +1,26 @@
+kcogs is pricing the cluster it runs in{{ with .Values.config.clusterName }} as "{{ . }}"{{ end }}.
+
+Open the UI:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kcogs.fullname" . }} 8080:{{ .Values.service.port }}
+  open http://localhost:8080
+
+Query the API (while port-forwarding):
+
+  curl -s localhost:8080/api/v1/costs/namespaces | jq '.namespaces[] | {namespace, totalCost}'
+{{- if .Values.ingress.enabled }}
+
+Ingress hosts: {{ range .Values.ingress.hosts }}{{ .host }} {{ end }}
+{{- end }}
+{{- if .Values.httpRoute.enabled }}
+
+HTTPRoute hostnames: {{ join " " .Values.httpRoute.hostnames }}
+{{- end }}
+{{- if or .Values.ingress.enabled .Values.httpRoute.enabled }}
+
+The UI and API have no login of their own: make sure an authenticating proxy is in front.
+{{- end }}
+{{- if not .Values.gcp.apiKey.existingSecret }}
+
+GKE nodes stay unpriced until gcp.apiKey.existingSecret names a Secret with a Cloud Billing API key.
+{{- end }}

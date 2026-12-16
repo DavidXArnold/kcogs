@@ -1,0 +1,163 @@
+# Generated from charts/kcogs by `make manifests`. Do not edit; change the chart.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kcogs
+---
+# Source: kcogs/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kcogs
+  namespace: kcogs
+  labels:
+    helm.sh/chart: kcogs-0.1.0
+    app.kubernetes.io/name: kcogs
+    app.kubernetes.io/instance: kcogs
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+
+---
+# Source: kcogs/templates/clusterrole.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kcogs
+  labels:
+    helm.sh/chart: kcogs-0.1.0
+    app.kubernetes.io/name: kcogs
+    app.kubernetes.io/instance: kcogs
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: [nodes, pods, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets, deployments, statefulsets, daemonsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [get, list, watch]
+  - apiGroups: [argoproj.io]
+    resources: [rollouts]
+    verbs: [get, list, watch]
+
+---
+# Source: kcogs/templates/clusterrolebinding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kcogs
+  labels:
+    helm.sh/chart: kcogs-0.1.0
+    app.kubernetes.io/name: kcogs
+    app.kubernetes.io/instance: kcogs
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kcogs
+subjects:
+  - kind: ServiceAccount
+    name: kcogs
+    namespace: kcogs
+
+---
+# Source: kcogs/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: kcogs
+  namespace: kcogs
+  labels:
+    helm.sh/chart: kcogs-0.1.0
+    app.kubernetes.io/name: kcogs
+    app.kubernetes.io/instance: kcogs
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kcogs
+    app.kubernetes.io/instance: kcogs
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+
+---
+# Source: kcogs/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kcogs
+  namespace: kcogs
+  labels:
+    helm.sh/chart: kcogs-0.1.0
+    app.kubernetes.io/name: kcogs
+    app.kubernetes.io/instance: kcogs
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kcogs
+      app.kubernetes.io/instance: kcogs
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: kcogs-0.1.0
+        app.kubernetes.io/name: kcogs
+        app.kubernetes.io/instance: kcogs
+        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      serviceAccountName: kcogs
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kcogs
+          image: "ghcr.io/johnjeffers/kcogs:0.1.0"
+          imagePullPolicy: IfNotPresent
+          args: [--in-cluster]
+          env:
+            - name: KCOGS_PORT
+              value: "8080"
+            - name: KCOGS_LOG_LEVEL
+              value: "info"
+            - name: KCOGS_PRICING_REFRESH_MINUTES
+              value: "60"
+            - name: KCOGS_ALLOW_CLUSTER_CHANGES
+              value: "false"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          resources:
+            limits:
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true

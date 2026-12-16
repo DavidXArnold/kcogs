@@ -1,0 +1,53 @@
+name: Chart
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: azure/setup-helm@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: helm/chart-testing-action@v2.7.0
+      - run: make chart-lint
+      - run: ct lint --config .github/ct.yaml --all
+      - name: deploy/kcogs.yaml matches the chart
+        run: |
+          make manifests
+          git diff --exit-code deploy/kcogs.yaml || {
+            echo "::error::deploy/kcogs.yaml is out of date. Run 'make manifests' and commit the result."
+            exit 1
+          }
+
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: azure/setup-helm@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: helm/chart-testing-action@v2.7.0
+      - uses: helm/kind-action@v1
+      - name: Build the image and load it into kind
+        run: |
+          docker build -t kcogs:ci .
+          kind load docker-image kcogs:ci --name chart-testing
+      # Installs the chart, waits for the pod to become ready, and runs helm test.
+      # kind nodes have no cloud provider, so they show as unpriced; that's expected.
+      - run: >
+          ct install --config .github/ct.yaml --all
+          --helm-extra-set-args "--set=image.repository=kcogs --set=image.tag=ci --set=image.pullPolicy=Never --set=config.clusterName=kind"

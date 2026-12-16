@@ -1,4 +1,4 @@
-.PHONY: dev backend frontend build image clean install vet update
+.PHONY: dev backend frontend build image manifests chart-lint clean install vet update
 
 # Run both backend and frontend for local development
 dev:
@@ -37,6 +37,19 @@ CONTAINER_TOOL ?= docker
 IMAGE ?= kcogs:dev
 image:
 	$(CONTAINER_TOOL) build --build-arg VERSION=$$(git describe --tags --always --dirty) -t $(IMAGE) .
+
+# Render deploy/kcogs.yaml, the plain manifest, from the Helm chart's defaults
+manifests:
+	{ echo '# Generated from charts/kcogs by `make manifests`. Do not edit; change the chart.'; \
+	  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: kcogs\n'; \
+	  helm template kcogs charts/kcogs --namespace kcogs --skip-tests; } > deploy/kcogs.yaml
+
+# Lint the Helm chart with default values and with every option on
+chart-lint:
+	helm lint charts/kcogs
+	helm lint charts/kcogs --set ingress.enabled=true --set httpRoute.enabled=true \
+		--set 'httpRoute.parentRefs[0].name=gateway' --set gcp.apiKey.existingSecret=gcp \
+		--set kubeconfig.existingSecret=kubeconfig --set config.clusterName=prod
 
 # Run go vet and staticcheck on backend
 vet:

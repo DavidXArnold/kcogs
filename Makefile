@@ -1,4 +1,4 @@
-.PHONY: dev backend frontend build clean install vet update
+.PHONY: dev backend frontend build image clean install vet update
 
 # Run both backend and frontend for local development
 dev:
@@ -28,9 +28,15 @@ update:
 # Build for production (single binary with embedded frontend)
 build:
 	cd frontend && npm run build
-	rm -rf backend/internal/api/dist
-	cp -r frontend/dist backend/internal/api/dist
+	find backend/internal/api/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
+	cp -r frontend/dist/. backend/internal/api/dist/
 	cd backend && go build -o bin/kcogs ./cmd/kcogs
+
+# Build the container image (set CONTAINER_TOOL=nerdctl or podman if needed)
+CONTAINER_TOOL ?= docker
+IMAGE ?= kcogs:dev
+image:
+	$(CONTAINER_TOOL) build --build-arg VERSION=$$(git describe --tags --always --dirty) -t $(IMAGE) .
 
 # Run go vet and staticcheck on backend
 vet:

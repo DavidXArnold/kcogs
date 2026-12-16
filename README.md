@@ -66,9 +66,10 @@ make vet                                        # go vet and staticcheck
 (cd frontend && npm run typecheck && npm test && npm run check)
 (cd frontend && npm run test:coverage)          # coverage report in frontend/coverage
 make chart-lint                                 # helm lint, with defaults and with every option on
+make chart-test                                 # chart template tests in test/chart (needs PyYAML)
 ```
 
-After changing the Helm chart, regenerate the plain manifest with `make manifests` and commit `deploy/kcogs.yaml`; CI fails if it's out of date.
+After changing the Helm chart, regenerate the plain manifest with `make manifests` and commit `deploy/kcogs.yaml`; CI fails if it's out of date. CI also installs the chart on a kind cluster once for each values file in `charts/kcogs/ci/` and runs `helm test`.
 
 ## Running in a cluster
 

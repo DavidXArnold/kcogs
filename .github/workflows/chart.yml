@@ -21,6 +21,8 @@ jobs:
           python-version: "3.13"
       - uses: helm/chart-testing-action@v2.7.0
       - run: make chart-lint
+      - run: pip install pyyaml
+      - run: make chart-test
       - run: ct lint --config .github/ct.yaml --all
       - name: deploy/kcogs.yaml matches the chart
         run: |
@@ -46,8 +48,9 @@ jobs:
         run: |
           docker build -t kcogs:ci .
           kind load docker-image kcogs:ci --name chart-testing
-      # Installs the chart, waits for the pod to become ready, and runs helm test.
-      # kind nodes have no cloud provider, so they show as unpriced; that's expected.
+      # Installs the chart once per charts/kcogs/ci/*-values.yaml, waits for the pod
+      # to become ready, and runs helm test. kind nodes have no cloud provider, so
+      # they show as unpriced; that's expected.
       - run: >
           ct install --config .github/ct.yaml --all
-          --helm-extra-set-args "--set=image.repository=kcogs --set=image.tag=ci --set=image.pullPolicy=Never --set=config.clusterName=kind"
+          --helm-extra-set-args "--set=image.repository=kcogs --set=image.tag=ci --set=image.pullPolicy=Never"

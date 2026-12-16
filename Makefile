@@ -1,4 +1,4 @@
-.PHONY: dev backend frontend build image manifests chart-lint clean install vet update
+.PHONY: dev backend frontend build image manifests chart-lint chart-test clean install vet update
 
 # Run both backend and frontend for local development
 dev:
@@ -63,3 +63,7 @@ clean:
 	rm -rf backend/internal/api/dist
 	mkdir -p backend/internal/api/dist
 	touch backend/internal/api/dist/.gitkeep
+
+# Test the Helm chart's templates (needs PyYAML)
+chart-test:
+	python3 -m unittest discover -s test/chart -v

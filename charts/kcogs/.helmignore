@@ -3,4 +3,5 @@
 *.orig
 *~
 .git/
-ci/
+/ci/
+/tests/

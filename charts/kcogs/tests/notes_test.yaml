@@ -1,0 +1,26 @@
+suite: notes
+templates:
+  - NOTES.txt
+release:
+  name: kcogs
+  namespace: kcogs
+tests:
+  - it: explains how to reach the UI and API, and that GKE needs a key
+    asserts:
+      - matchRegexRaw: { pattern: "kubectl -n kcogs port-forward svc/kcogs 8080:80" }
+      - matchRegexRaw: { pattern: "curl -s localhost:8080/api/v1/costs/namespaces" }
+      - matchRegexRaw: { pattern: "GKE nodes stay unpriced" }
+      - notMatchRegexRaw: { pattern: "authenticating proxy" }
+
+  - it: names the cluster, lists hosts, and warns when kcogs is exposed
+    set:
+      config.clusterName: prod
+      gcp.apiKey.existingSecret: kcogs-gcp
+      ingress.enabled: true
+      httpRoute: { enabled: true, parentRefs: [{ name: gateway }], hostnames: [kcogs.example.com] }
+    asserts:
+      - matchRegexRaw: { pattern: 'pricing the cluster it runs in as "prod"' }
+      - matchRegexRaw: { pattern: "Ingress hosts: kcogs.example.com" }
+      - matchRegexRaw: { pattern: "HTTPRoute hostnames: kcogs.example.com" }
+      - matchRegexRaw: { pattern: "authenticating proxy" }
+      - notMatchRegexRaw: { pattern: "GKE nodes stay unpriced" }

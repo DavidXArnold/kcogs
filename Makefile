@@ -64,6 +64,6 @@ clean:
 	mkdir -p backend/internal/api/dist
 	touch backend/internal/api/dist/.gitkeep
 
-# Test the Helm chart's templates (needs PyYAML)
+# Test the Helm chart's templates (needs the helm-unittest plugin)
 chart-test:
-	python3 -m unittest discover -s test/chart -v
+	helm unittest charts/kcogs

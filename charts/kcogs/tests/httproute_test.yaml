@@ -1,0 +1,31 @@
+suite: httproute
+templates:
+  - httproute.yaml
+release:
+  name: kcogs
+  namespace: kcogs
+tests:
+  - it: is off by default
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: attaches to the gateway and sends traffic to the service port
+    set:
+      service.port: 8081
+      httpRoute:
+        enabled: true
+        annotations: { a: b }
+        parentRefs: [{ name: gateway, namespace: gateway-system }]
+        hostnames: [kcogs.example.com]
+    asserts:
+      - isKind: { of: HTTPRoute }
+      - equal: { path: spec.parentRefs, value: [{ name: gateway, namespace: gateway-system }] }
+      - equal: { path: spec.hostnames, value: [kcogs.example.com] }
+      - equal: { path: spec.rules, value: [{ backendRefs: [{ name: kcogs, port: 8081 }] }] }
+      - equal: { path: metadata.annotations, value: { a: b } }
+
+  - it: needs a gateway
+    set:
+      httpRoute.enabled: true
+    asserts:
+      - failedTemplate: { errorMessage: httpRoute.parentRefs must name at least one Gateway }

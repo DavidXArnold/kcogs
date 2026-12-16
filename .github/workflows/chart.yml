@@ -21,7 +21,8 @@ jobs:
           python-version: "3.13"
       - uses: helm/chart-testing-action@v2.7.0
       - run: make chart-lint
-      - run: pip install pyyaml
+      - name: Install helm-unittest
+        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.3.0 $(helm version --short | grep -q '^v4' && echo --verify=false)
       - run: make chart-test
       - run: ct lint --config .github/ct.yaml --all
       - name: deploy/kcogs.yaml matches the chart

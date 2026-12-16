@@ -1,0 +1,140 @@
+suite: deployment
+templates:
+  - deployment.yaml
+release:
+  name: kcogs
+  namespace: kcogs
+chart:
+  appVersion: 9.9.9
+tests:
+  - it: runs in-cluster with cluster changes off
+    asserts:
+      - isKind: { of: Deployment }
+      - equal: { path: metadata.namespace, value: kcogs }
+      - equal: { path: 'spec.template.spec.containers[0].args', value: [--in-cluster] }
+      - equal:
+          path: 'spec.template.spec.containers[0].env'
+          value:
+            - { name: KCOGS_PORT, value: "8080" }
+            - { name: KCOGS_LOG_LEVEL, value: info }
+            - { name: KCOGS_PRICING_REFRESH_MINUTES, value: "60" }
+            - { name: KCOGS_ALLOW_CLUSTER_CHANGES, value: "false" }
+
+  - it: defaults the image tag to the app version
+    asserts:
+      - equal: { path: 'spec.template.spec.containers[0].image', value: ghcr.io/johnjeffers/kcogs:9.9.9 }
+      - equal: { path: 'spec.template.spec.containers[0].imagePullPolicy', value: IfNotPresent }
+      - equal: { path: 'metadata.labels["app.kubernetes.io/version"]', value: 9.9.9 }
+
+  - it: is locked down
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      - equal:
+          path: 'spec.template.spec.containers[0].securityContext'
+          value: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+      - notExists: { path: spec.template.spec.volumes }
+      - notExists: { path: 'spec.template.spec.containers[0].volumeMounts' }
+
+  - it: probes kcogs and sizes it for the GCP price list
+    asserts:
+      - equal: { path: 'spec.template.spec.containers[0].readinessProbe.httpGet', value: { path: /readyz, port: http } }
+      - equal: { path: 'spec.template.spec.containers[0].livenessProbe.httpGet', value: { path: /healthz, port: http } }
+      - equal:
+          path: 'spec.template.spec.containers[0].ports'
+          value: [{ name: http, containerPort: 8080, protocol: TCP }]
+      - equal: { path: 'spec.template.spec.containers[0].resources.requests.memory', value: 256Mi }
+      - equal: { path: 'spec.template.spec.containers[0].resources.limits.memory', value: 512Mi }
+
+  - it: selects its own pods and uses the chart's service account
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value: { app.kubernetes.io/name: kcogs, app.kubernetes.io/instance: kcogs }
+      - isSubset:
+          path: spec.template.metadata.labels
+          content: { app.kubernetes.io/name: kcogs, app.kubernetes.io/instance: kcogs }
+      - equal: { path: spec.template.spec.serviceAccountName, value: kcogs }
+      - equal: { path: 'metadata.labels["app.kubernetes.io/managed-by"]', value: Helm }
+
+  - it: turns config values into environment variables
+    set:
+      config.clusterName: prod-us-east-1
+      config.logLevel: debug
+      config.pricingRefreshMinutes: 15
+      config.allowClusterChanges: true
+    asserts:
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_CLUSTER_NAME, value: prod-us-east-1 } }
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_LOG_LEVEL, value: debug } }
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_PRICING_REFRESH_MINUTES, value: "15" } }
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_ALLOW_CLUSTER_CHANGES, value: "true" } }
+
+  - it: reads the GCP key from the named Secret
+    set:
+      gcp.apiKey.existingSecret: kcogs-gcp
+      gcp.apiKey.key: token
+    asserts:
+      - contains:
+          path: 'spec.template.spec.containers[0].env'
+          content: { name: KCOGS_GCP_API_KEY, valueFrom: { secretKeyRef: { name: kcogs-gcp, key: token } } }
+
+  - it: mounts the kubeconfig Secret read-only and points kcogs at it
+    set:
+      kubeconfig.existingSecret: kcogs-kubeconfig
+      kubeconfig.key: config
+    asserts:
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_KUBECONFIG, value: /etc/kcogs/kubeconfig/config } }
+      - equal:
+          path: 'spec.template.spec.containers[0].volumeMounts'
+          value: [{ name: kubeconfig, mountPath: /etc/kcogs/kubeconfig, readOnly: true }]
+      - equal:
+          path: spec.template.spec.volumes
+          value: [{ name: kubeconfig, secret: { secretName: kcogs-kubeconfig } }]
+
+  - it: appends extraEnv after the chart's own variables
+    set:
+      extraEnv: [{ name: HTTPS_PROXY, value: "http://proxy:3128" }]
+    asserts:
+      - lengthEqual: { path: 'spec.template.spec.containers[0].env', count: 5 }
+      - equal: { path: 'spec.template.spec.containers[0].env[4]', value: { name: HTTPS_PROXY, value: "http://proxy:3128" } }
+
+  - it: takes another image, pull policy, and pull secret
+    set:
+      image: { repository: registry.example.com/kcogs, tag: dev, pullPolicy: Never }
+      imagePullSecrets: [{ name: regcred }]
+    asserts:
+      - equal: { path: 'spec.template.spec.containers[0].image', value: registry.example.com/kcogs:dev }
+      - equal: { path: 'spec.template.spec.containers[0].imagePullPolicy', value: Never }
+      - equal: { path: spec.template.spec.imagePullSecrets, value: [{ name: regcred }] }
+      - equal: { path: 'metadata.labels["app.kubernetes.io/version"]', value: dev }
+
+  - it: sets replicas, scheduling, and pod metadata
+    set:
+      replicaCount: 2
+      nodeSelector: { pool: system }
+      tolerations: [{ key: dedicated, operator: Exists }]
+      affinity: { podAntiAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [] } }
+      podAnnotations: { team: finops }
+      podLabels: { tier: tools }
+    asserts:
+      - equal: { path: spec.replicas, value: 2 }
+      - equal: { path: spec.template.spec.nodeSelector, value: { pool: system } }
+      - equal: { path: spec.template.spec.tolerations, value: [{ key: dedicated, operator: Exists }] }
+      - exists: { path: spec.template.spec.affinity.podAntiAffinity }
+      - equal: { path: spec.template.metadata.annotations, value: { team: finops } }
+      - equal: { path: spec.template.metadata.labels.tier, value: tools }
+
+  - it: leaves out probes, resources, and security contexts that are turned off
+    set:
+      readinessProbe: null
+      livenessProbe: null
+      resources: null
+      securityContext: null
+      podSecurityContext: null
+    asserts:
+      - notExists: { path: 'spec.template.spec.containers[0].readinessProbe' }
+      - notExists: { path: 'spec.template.spec.containers[0].livenessProbe' }
+      - notExists: { path: 'spec.template.spec.containers[0].resources' }
+      - notExists: { path: 'spec.template.spec.containers[0].securityContext' }
+      - notExists: { path: spec.template.spec.securityContext }

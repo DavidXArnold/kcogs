@@ -1,0 +1,48 @@
+suite: names
+templates:
+  - deployment.yaml
+  - service.yaml
+  - serviceaccount.yaml
+  - clusterrole.yaml
+  - clusterrolebinding.yaml
+release:
+  namespace: kcogs
+tests:
+  - it: prefixes the chart name to the release name
+    release:
+      name: prod
+    template: deployment.yaml
+    asserts:
+      - equal: { path: metadata.name, value: prod-kcogs }
+
+  - it: uses the release name alone when it already contains the chart name
+    release:
+      name: kcogs-prod
+    template: deployment.yaml
+    asserts:
+      - equal: { path: metadata.name, value: kcogs-prod }
+
+  - it: takes a full name override
+    release:
+      name: prod
+    template: deployment.yaml
+    set:
+      fullnameOverride: cost
+    asserts:
+      - equal: { path: metadata.name, value: cost }
+
+  - it: takes a name override, in names and labels
+    release:
+      name: prod
+    template: deployment.yaml
+    set:
+      nameOverride: cogs
+    asserts:
+      - equal: { path: metadata.name, value: prod-cogs }
+      - equal: { path: 'metadata.labels["app.kubernetes.io/name"]', value: cogs }
+
+  - it: keeps every name within 63 characters for the longest release name
+    release:
+      name: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    asserts:
+      - matchRegex: { path: metadata.name, pattern: "^.{1,63}$" }

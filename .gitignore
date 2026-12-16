@@ -15,6 +15,7 @@ backend/bin
 backend/internal/api/dist/*
 !backend/internal/api/dist/.gitkeep
 dist-ssr
+coverage
 *.local
 
 # Editor directories and files

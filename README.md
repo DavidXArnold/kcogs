@@ -62,8 +62,9 @@ Run the checks:
 
 ```sh
 make vet                                        # go vet and staticcheck
-(cd backend && go test ./...)
-(cd frontend && npm run typecheck && npm run check)
+(cd backend && go test -race -cover ./...)
+(cd frontend && npm run typecheck && npm test && npm run check)
+(cd frontend && npm run test:coverage)          # coverage report in frontend/coverage
 make chart-lint                                 # helm lint, with defaults and with every option on
 ```
 

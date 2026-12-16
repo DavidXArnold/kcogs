@@ -22,7 +22,7 @@ jobs:
           cache-dependency-path: backend/go.sum
       - run: go vet ./...
       - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-      - run: go test ./...
+      - run: go test -race -cover ./...
 
   frontend:
     runs-on: ubuntu-latest
@@ -38,6 +38,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
+      - run: npm run test:coverage
       - run: npm run build
 
   image:

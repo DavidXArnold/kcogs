@@ -68,3 +68,18 @@ func TestClusterChangesCanBeTurnedOff(t *testing.T) {
 	RequireClusterChanges(true)(next).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/kubeconfig", nil))
 	require.Equal(t, http.StatusNoContent, rec.Code)
 }
+
+func TestSettingsHandler(t *testing.T) {
+	rec := httptest.NewRecorder()
+	SettingsHandler(SettingsResponse{Version: "1.2.3", InCluster: true})(rec, httptest.NewRequest(http.MethodGet, "/api/v1/config", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	require.JSONEq(t, `{"version":"1.2.3","inCluster":true,"allowClusterChanges":false}`, rec.Body.String())
+}
+
+func TestRefusedClusterChangesSayHowToAllowThem(t *testing.T) {
+	rec := httptest.NewRecorder()
+	RequireClusterChanges(false)(http.NotFoundHandler()).ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/clusters/prod", nil))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	require.Contains(t, rec.Body.String(), "KCOGS_ALLOW_CLUSTER_CHANGES=true")
+}

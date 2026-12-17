@@ -80,7 +80,7 @@ make image                                      # or: docker build -t kcogs .
 make image CONTAINER_TOOL=nerdctl IMAGE=registry.example.com/kcogs:dev
 ```
 
-Tagged releases (`v*`) publish `linux/amd64` and `linux/arm64` images to `ghcr.io/<owner>/kcogs`. The image is distroless, about 36 MB, and runs as user 65532.
+Tagged releases (`v*`) publish `linux/amd64` and `linux/arm64` images to `ghcr.io/<owner>/kcogs`. The image is built `FROM scratch`: only the static binary and a CA bundle for the cloud price APIs, no shell. It is about 31 MB and runs as user 65532. With no shell to `kubectl exec` into, debug a pod with `kubectl debug -it <pod> --image=busybox --target=kcogs`.
 
 ### Deploy
 

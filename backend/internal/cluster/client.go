@@ -2,11 +2,15 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"sync"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
 
@@ -27,7 +31,12 @@ func NewClientFromConfig(name string, config *api.Config, contextName string) (*
 	if err != nil {
 		return nil, fmt.Errorf("building config for context %s: %w", contextName, err)
 	}
+	return NewClientFromRESTConfig(name, contextName, restConfig)
+}
 
+// NewClientFromRESTConfig creates a cluster client from a REST config, such
+// as rest.InClusterConfig's. contextName is what the UI shows as its context.
+func NewClientFromRESTConfig(name, contextName string, restConfig *rest.Config) (*Client, error) {
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("creating clientset: %w", err)
@@ -39,6 +48,13 @@ func NewClientFromConfig(name string, config *api.Config, contextName string) (*
 		clientset: clientset,
 	}, nil
 }
+
+// InClusterContext is the context shown for the cluster kcogs runs in.
+const InClusterContext = "in-cluster"
+
+// inClusterConfig reads the pod's service account. Tests replace it, since
+// the real one reads fixed paths under /var/run/secrets.
+var inClusterConfig = rest.InClusterConfig
 
 // Name returns the cluster name
 func (c *Client) Name() string {
@@ -186,6 +202,77 @@ func (m *Manager) AddCluster(ctx context.Context, name, contextName string) erro
 	}
 
 	m.clients[name] = client
+	return nil
+}
+
+// LoadKubeconfigFile reads a kubeconfig at startup and connects each of its
+// contexts, named after the context. It returns the contexts it connected and
+// why the others failed; one context failing does not stop the rest.
+func (m *Manager) LoadKubeconfigFile(ctx context.Context, path string) ([]string, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading kubeconfig: %w", err)
+	}
+	if err := m.AddKubeconfigContent(content, path); err != nil {
+		return nil, err
+	}
+	contexts, err := m.ListContexts()
+	if err != nil {
+		return nil, err
+	}
+	var connected []string
+	var errs []error
+	for _, c := range contexts {
+		if err := m.AddCluster(ctx, c.Name, c.Name); err != nil {
+			errs = append(errs, fmt.Errorf("context %s: %w", c.Name, err))
+			continue
+		}
+		connected = append(connected, c.Name)
+	}
+	slices.Sort(connected)
+	return connected, errors.Join(errs...)
+}
+
+// InClusterClient is a client for the cluster kcogs runs in, using its pod's
+// service account.
+func InClusterClient() (kubernetes.Interface, error) {
+	restConfig, err := inClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("reading in-cluster config: %w", err)
+	}
+	return kubernetes.NewForConfig(restConfig)
+}
+
+// AddInCluster connects to the cluster kcogs runs in, using its pod's
+// service account. The cluster is added without checking that it answers, so
+// a failure at startup is not permanent; Answers checks it later.
+func (m *Manager) AddInCluster(name string) error {
+	restConfig, err := inClusterConfig()
+	if err != nil {
+		return fmt.Errorf("reading in-cluster config: %w", err)
+	}
+	client, err := NewClientFromRESTConfig(name, InClusterContext, restConfig)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.clients[name]; exists {
+		return fmt.Errorf("a cluster named %q is already connected", name)
+	}
+	m.clients[name] = client
+	return nil
+}
+
+// Answers reports whether the named connected cluster answers.
+func (m *Manager) Answers(ctx context.Context, name string) error {
+	client, ok := m.GetCluster(name)
+	if !ok {
+		return fmt.Errorf("cluster %s is not connected", name)
+	}
+	if err := client.IsHealthy(ctx); err != nil {
+		return fmt.Errorf("cluster %s: %w", name, err)
+	}
 	return nil
 }
 

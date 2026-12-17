@@ -1,0 +1,6 @@
+# chart-testing (ct) settings
+chart-dirs: [charts]
+target-branch: main
+# The chart's version is set from the git tag at release, not bumped by hand
+check-version-increment: false
+validate-maintainers: false

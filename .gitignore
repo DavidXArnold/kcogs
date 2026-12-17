@@ -10,8 +10,12 @@ lerna-debug.log*
 node_modules
 dist
 backend/bin
+# Keep the embed directory so the backend builds without a frontend build
+!backend/internal/api/dist/
+backend/internal/api/dist/*
 !backend/internal/api/dist/.gitkeep
 dist-ssr
+coverage
 *.local
 
 # Editor directories and files

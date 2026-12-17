@@ -1,0 +1,39 @@
+suite: ingress
+templates:
+  - ingress.yaml
+release:
+  name: kcogs
+  namespace: kcogs
+tests:
+  - it: is off by default
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: routes each host and path to the service
+    set:
+      ingress:
+        enabled: true
+        className: nginx
+        annotations: { a: b }
+        tls: [{ secretName: kcogs-tls, hosts: [kcogs.example.com] }]
+    asserts:
+      - isKind: { of: Ingress }
+      - equal: { path: spec.ingressClassName, value: nginx }
+      - equal: { path: metadata.annotations, value: { a: b } }
+      - equal: { path: spec.tls, value: [{ secretName: kcogs-tls, hosts: [kcogs.example.com] }] }
+      - equal:
+          path: spec.rules
+          value:
+            - host: kcogs.example.com
+              http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend: { service: { name: kcogs, port: { name: http } } }
+
+  - it: leaves the class and TLS to the cluster when unset
+    set:
+      ingress.enabled: true
+    asserts:
+      - notExists: { path: spec.ingressClassName }
+      - notExists: { path: spec.tls }

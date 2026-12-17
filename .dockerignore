@@ -1,0 +1,11 @@
+.git
+.github
+plans
+images
+**/node_modules
+frontend/dist
+backend/bin
+backend/internal/api/dist/*
+!backend/internal/api/dist/.gitkeep
+**/*.log
+.DS_Store

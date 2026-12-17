@@ -1,0 +1,16 @@
+# ct install: non-default options that need nothing outside the chart
+config:
+  clusterName: ct
+  logLevel: debug
+  allowClusterChanges: true
+rbac:
+  argoRollouts: false
+service:
+  port: 8081
+ingress:
+  enabled: true
+extraEnv:
+  - name: EXAMPLE
+    value: "1"
+podLabels:
+  scenario: options

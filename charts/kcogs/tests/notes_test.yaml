@@ -1,0 +1,45 @@
+suite: notes
+templates:
+  - NOTES.txt
+release:
+  name: kcogs
+  namespace: kcogs
+tests:
+  - it: explains how to reach the UI and API, and that GKE needs a key
+    asserts:
+      - matchRegexRaw: { pattern: "kubectl -n kcogs port-forward svc/kcogs 8080:80" }
+      - matchRegexRaw: { pattern: "curl -s localhost:8080/api/v1/costs/namespaces" }
+      - matchRegexRaw: { pattern: "GKE nodes stay unpriced" }
+      - notMatchRegexRaw: { pattern: "authenticating proxy" }
+
+  - it: names the cluster, lists hosts, and warns when kcogs is exposed
+    set:
+      config.clusterName: prod
+      gcp.apiKey.existingSecret: kcogs-gcp
+      ingress.enabled: true
+      httpRoute: { enabled: true, parentRefs: [{ name: gateway }], hostnames: [kcogs.example.com] }
+    asserts:
+      - matchRegexRaw: { pattern: 'pricing the cluster it runs in as "prod"' }
+      - matchRegexRaw: { pattern: "Ingress hosts: kcogs.example.com" }
+      - matchRegexRaw: { pattern: "HTTPRoute hostnames: kcogs.example.com" }
+      - matchRegexRaw: { pattern: "authenticating proxy" }
+      - notMatchRegexRaw: { pattern: "GKE nodes stay unpriced" }
+
+  - it: shows kubectl examples when the aggregated API is on
+    set:
+      aggregatedApi.enabled: true
+    asserts:
+      - matchRegexRaw: { pattern: "kubectl wait --for=condition=Available apiservice/v1alpha1.cost.kcogs.io" }
+      - matchRegexRaw: { pattern: "kubectl get namespacecosts -A" }
+      - matchRegexRaw: { pattern: "Anyone who can view a namespace can see its costs" }
+
+  - it: doesn't claim viewers can see costs when the viewer role isn't aggregated
+    set:
+      aggregatedApi: { enabled: true, viewerRole: { create: true, aggregateToView: false } }
+    asserts:
+      - matchRegexRaw: { pattern: "kubectl get clustercosts" }
+      - notMatchRegexRaw: { pattern: "Anyone who can view" }
+
+  - it: leaves kubectl out when the aggregated API is off
+    asserts:
+      - notMatchRegexRaw: { pattern: "kubectl get clustercosts" }

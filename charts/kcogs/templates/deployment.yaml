@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kcogs.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "kcogs.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "kcogs.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "kcogs.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: kcogs
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --in-cluster
+            {{- if .Values.aggregatedApi.enabled }}
+            - --aggregated-api
+            - --secure-port={{ .Values.aggregatedApi.securePort }}
+            - --tls-cert-file=/etc/kcogs/tls/tls.crt
+            - --tls-private-key-file=/etc/kcogs/tls/tls.key
+            {{- end }}
+          env:
+            - name: KCOGS_PORT
+              value: "8080"
+            - name: KCOGS_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            - name: KCOGS_PRICING_REFRESH_MINUTES
+              value: {{ .Values.config.pricingRefreshMinutes | quote }}
+            - name: KCOGS_ALLOW_CLUSTER_CHANGES
+              value: {{ .Values.config.allowClusterChanges | quote }}
+            - name: KCOGS_SHUTDOWN_DELAY_SECONDS
+              value: {{ .Values.config.shutdownDelaySeconds | quote }}
+            {{- with .Values.config.clusterName }}
+            - name: KCOGS_CLUSTER_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.gcp.apiKey.existingSecret }}
+            - name: KCOGS_GCP_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.gcp.apiKey.existingSecret }}
+                  key: {{ .Values.gcp.apiKey.key }}
+            {{- end }}
+            {{- if .Values.kubeconfig.existingSecret }}
+            - name: KCOGS_KUBECONFIG
+              value: /etc/kcogs/kubeconfig/{{ .Values.kubeconfig.key }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- if .Values.aggregatedApi.enabled }}
+            - name: https
+              containerPort: {{ .Values.aggregatedApi.securePort }}
+              protocol: TCP
+            {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if or .Values.kubeconfig.existingSecret .Values.aggregatedApi.enabled }}
+          volumeMounts:
+            {{- if .Values.kubeconfig.existingSecret }}
+            - name: kubeconfig
+              mountPath: /etc/kcogs/kubeconfig
+              readOnly: true
+            {{- end }}
+            {{- if .Values.aggregatedApi.enabled }}
+            - name: api-tls
+              mountPath: /etc/kcogs/tls
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.kubeconfig.existingSecret .Values.aggregatedApi.enabled }}
+      volumes:
+        {{- if .Values.kubeconfig.existingSecret }}
+        - name: kubeconfig
+          secret:
+            secretName: {{ .Values.kubeconfig.existingSecret }}
+        {{- end }}
+        {{- if .Values.aggregatedApi.enabled }}
+        - name: api-tls
+          secret:
+            secretName: {{ include "kcogs.apiTLSSecretName" . }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

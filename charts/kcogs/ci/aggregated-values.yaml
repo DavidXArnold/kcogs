@@ -1,0 +1,3 @@
+# ct install: the aggregated API, with the chart's own CA
+aggregatedApi:
+  enabled: true

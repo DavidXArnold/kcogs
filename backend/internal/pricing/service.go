@@ -56,6 +56,11 @@ type Service struct {
 
 	vms     rateCache[VM, float64]
 	fargate rateCache[string, FargateRates]
+
+	// preloaded is closed once Preload has finished, whether or not it
+	// worked, or at once when there is nothing to preload.
+	preloaded   chan struct{}
+	preloadOnce sync.Once
 }
 
 // NewService creates a Service. It makes no requests until a price is asked
@@ -67,7 +72,8 @@ func NewService(options Options) *Service {
 		openAWS: func(ctx context.Context) (awsRates, error) {
 			return NewAWSPriceLookup(ctx)
 		},
-		azure: NewAzurePriceLookup(&http.Client{Timeout: 30 * time.Second}, AzureRetailPricesURL),
+		azure:     NewAzurePriceLookup(&http.Client{Timeout: 30 * time.Second}, AzureRetailPricesURL),
+		preloaded: make(chan struct{}),
 	}
 	if options.GCPAPIKey != "" {
 		// A catalog read outlives any one request, so the client bounds each
@@ -81,15 +87,23 @@ func NewService(options Options) *Service {
 // read is a large download.
 func (s *Service) Preload() {
 	if s.gcp == nil {
+		s.preloadOnce.Do(func() { close(s.preloaded) })
 		return
 	}
 	go func() {
+		defer s.preloadOnce.Do(func() { close(s.preloaded) })
 		ctx, cancel := context.WithTimeout(context.Background(), gcpCatalogReadTimeout)
 		defer cancel()
 		if err := s.gcp.LoadPrices(ctx); err != nil {
 			slog.Warn("preloading GCP prices failed", "issue", IssueOf(err), "error", err)
 		}
 	}()
+}
+
+// Preloaded is closed once Preload has finished. A failed preload counts as
+// finished: the nodes it would have priced report why they have no price.
+func (s *Service) Preloaded() <-chan struct{} {
+	return s.preloaded
 }
 
 // VMRate is the VM's hourly USD rate.

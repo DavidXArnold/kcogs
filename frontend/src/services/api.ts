@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { ClustersResponse, KubeconfigResponse } from '../types/cluster';
+import type { ClustersResponse, KubeconfigResponse, SettingsResponse } from '../types/cluster';
 import type { AlgorithmListResponse, CostFilters, CostResponse } from '../types/cost';
 
 const api = axios.create({
@@ -57,6 +57,11 @@ export const costApi = {
 };
 
 export const clusterApi = {
+  async getSettings(): Promise<SettingsResponse> {
+    const response = await api.get<SettingsResponse>('/config');
+    return response.data;
+  },
+
   async getKubeconfig(): Promise<KubeconfigResponse> {
     const response = await api.get<KubeconfigResponse>('/kubeconfig');
     return response.data;

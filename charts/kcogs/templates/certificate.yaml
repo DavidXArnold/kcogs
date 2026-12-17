@@ -1,0 +1,34 @@
+{{- if and .Values.aggregatedApi.enabled .Values.aggregatedApi.certManager.enabled }}
+{{- $secretName := include "kcogs.apiTLSSecretName" . }}
+{{- if not .Values.aggregatedApi.certManager.issuerRef }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "kcogs.fullname" . }}-selfsigned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  # Named like its Secret, which the APIService's inject-ca-from annotation names
+  name: {{ $secretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+spec:
+  secretName: {{ $secretName }}
+  dnsNames:
+    {{- include "kcogs.serviceDNSNames" . | fromJsonArray | toYaml | nindent 4 }}
+  issuerRef:
+    {{- with .Values.aggregatedApi.certManager.issuerRef }}
+    {{- toYaml . | nindent 4 }}
+    {{- else }}
+    name: {{ include "kcogs.fullname" . }}-selfsigned
+    kind: Issuer
+    {{- end }}
+{{- end }}

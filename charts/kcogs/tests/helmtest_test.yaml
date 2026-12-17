@@ -1,0 +1,26 @@
+suite: helm test pod
+templates:
+  - tests/test-connection.yaml
+release:
+  name: kcogs
+  namespace: kcogs
+tests:
+  - it: calls /readyz through the service as a test hook
+    asserts:
+      - isKind: { of: Pod }
+      - equal: { path: metadata.name, value: kcogs-test }
+      - equal: { path: 'metadata.annotations["helm.sh/hook"]', value: test }
+      - equal: { path: 'spec.containers[0].command', value: [wget, -qO-, "http://kcogs:80/readyz"] }
+      - equal: { path: spec.securityContext.runAsNonRoot, value: true }
+
+  - it: follows the service port
+    set:
+      service.port: 8081
+    asserts:
+      - equal: { path: 'spec.containers[0].command[2]', value: "http://kcogs:8081/readyz" }
+
+  - it: keeps its name within 63 characters for the longest release name
+    release:
+      name: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    asserts:
+      - matchRegex: { path: metadata.name, pattern: "^.{1,63}$" }

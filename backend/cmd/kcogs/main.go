@@ -86,12 +86,14 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 	}
 
 	dataProvider := store.NewClusterDataProvider(clusterManager, pricingService)
+	shuttingDown := make(chan struct{})
 	server := api.NewServer(cfg, calculator, dataProvider, clusterManager, api.RouterOptions{
 		Version:             version,
 		InCluster:           cfg.Clusters.InCluster,
 		AllowClusterChanges: cfg.Clusters.ChangesAllowed(),
 		RequiredCluster:     requiredCluster(cfg.Clusters),
 		PricesLoaded:        pricingService.Preloaded(),
+		ShuttingDown:        shuttingDown,
 	}, logger)
 
 	serveErr := make(chan error, 1)
@@ -104,6 +106,14 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 		// The server stopped on its own, such as when the port is taken
 		return fmt.Errorf("serving: %w", err)
 	case <-ctx.Done():
+	}
+
+	// Report not ready and keep serving for the delay, so requests Kubernetes
+	// still routes here finish before the port closes
+	close(shuttingDown)
+	if delay := time.Duration(cfg.Server.ShutdownDelaySeconds) * time.Second; delay > 0 {
+		logger.Info("shutting down after a delay", "delay", delay.String())
+		time.Sleep(delay)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

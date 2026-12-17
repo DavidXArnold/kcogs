@@ -117,6 +117,7 @@ spec:
         app.kubernetes.io/managed-by: Helm
     spec:
       serviceAccountName: kcogs
+      terminationGracePeriodSeconds: 40
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -135,6 +136,8 @@ spec:
               value: "60"
             - name: KCOGS_ALLOW_CLUSTER_CHANGES
               value: "false"
+            - name: KCOGS_SHUTDOWN_DELAY_SECONDS
+              value: "5"
           ports:
             - name: http
               containerPort: 8080

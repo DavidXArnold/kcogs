@@ -23,6 +23,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "kcogs.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -45,6 +46,8 @@ spec:
               value: {{ .Values.config.pricingRefreshMinutes | quote }}
             - name: KCOGS_ALLOW_CLUSTER_CHANGES
               value: {{ .Values.config.allowClusterChanges | quote }}
+            - name: KCOGS_SHUTDOWN_DELAY_SECONDS
+              value: {{ .Values.config.shutdownDelaySeconds | quote }}
             {{- with .Values.config.clusterName }}
             - name: KCOGS_CLUSTER_NAME
               value: {{ . | quote }}

@@ -22,6 +22,9 @@ type RouterOptions struct {
 	RequiredCluster string
 	// PricesLoaded is closed once prices loaded at startup are ready.
 	PricesLoaded <-chan struct{}
+	// ShuttingDown is closed when kcogs has been told to stop; readiness
+	// then fails while requests in flight finish.
+	ShuttingDown <-chan struct{}
 }
 
 // NewRouter creates and configures the HTTP router
@@ -30,7 +33,7 @@ func NewRouter(calculator *cogs.Calculator, dataProvider store.DataProvider, clu
 
 	// Probes answer before the request logger, so kubelet checks every few
 	// seconds don't fill the log.
-	probes := handlers.NewProbesHandler(clusterManager, options.RequiredCluster, options.PricesLoaded)
+	probes := handlers.NewProbesHandler(clusterManager, options.RequiredCluster, options.PricesLoaded, options.ShuttingDown)
 	r.Get("/healthz", probes.Healthz)
 	r.Get("/readyz", probes.Readyz)
 

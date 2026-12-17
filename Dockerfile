@@ -29,10 +29,14 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/kcogs ./cmd/kcogs
 
-# Static binary, CA certificates for the cloud price APIs, and no shell
-FROM gcr.io/distroless/static-debian12:nonroot
+# Nothing but the static binary and the CA certificates the cloud price APIs
+# need: no shell, no libc, no users file. Build tools come from the alpine
+# images above, so their CA bundle is kept current by rebuilding.
+FROM scratch
+COPY --from=backend /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 COPY --from=backend /out/kcogs /kcogs
-# Numeric, so runAsNonRoot can verify it (65532 is distroless's nonroot)
+# Numeric, since there is no /etc/passwd, and so runAsNonRoot can verify it
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/kcogs"]

@@ -132,7 +132,7 @@ kubectl apply -f deploy/kcogs.yaml
 kubectl -n kcogs rollout status deploy/kcogs
 ```
 
-It uses the image `ghcr.io/johnjeffers/kcogs` at the chart's version. To use your own, edit the Deployment's `image`, or build one with `make image` (`make image CONTAINER_TOOL=nerdctl IMAGE=registry.example.com/kcogs:dev` for other tools and names). The image is distroless, about 36 MB, and runs as user 65532.
+It uses the image `ghcr.io/johnjeffers/kcogs` at the chart's version. To use your own, edit the Deployment's `image`, or build one with `make image` (`make image CONTAINER_TOOL=nerdctl IMAGE=registry.example.com/kcogs:dev` for other tools and names). The image is built `FROM scratch`: only the static binary and a CA bundle for the cloud price APIs, no shell. It is about 31 MB and runs as user 65532. With no shell to `kubectl exec` into, debug a pod with `kubectl debug -it <pod> --image=busybox --target=kcogs`.
 
 ### Open the UI and query the API
 

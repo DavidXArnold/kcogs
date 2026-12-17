@@ -10,10 +10,11 @@ import (
 
 // Config holds all application configuration
 type Config struct {
-	Server   ServerConfig   `yaml:"server"`
-	Clusters ClustersConfig `yaml:"clusters"`
-	Pricing  PricingConfig  `yaml:"pricing"`
-	Log      LogConfig      `yaml:"log"`
+	Server        ServerConfig        `yaml:"server"`
+	Clusters      ClustersConfig      `yaml:"clusters"`
+	AggregatedAPI AggregatedAPIConfig `yaml:"aggregatedApi"`
+	Pricing       PricingConfig       `yaml:"pricing"`
+	Log           LogConfig           `yaml:"log"`
 }
 
 // ClustersConfig says which clusters kcogs reads and whether people using
@@ -31,6 +32,18 @@ type ClustersConfig struct {
 	// anyone who can reach the UI would otherwise make kcogs use their
 	// credentials.
 	AllowChanges *bool `yaml:"allowChanges"`
+}
+
+// AggregatedAPIConfig serves cost.kcogs.io/v1alpha1 as a Kubernetes
+// aggregated API, for kubectl and other Kubernetes clients.
+type AggregatedAPIConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// SecurePort is the HTTPS port kube-apiserver forwards requests to.
+	SecurePort int `yaml:"securePort"`
+	// TLSCertFile and TLSKeyFile are the serving certificate and key. The
+	// files are read again when they change.
+	TLSCertFile string `yaml:"tlsCertFile"`
+	TLSKeyFile  string `yaml:"tlsKeyFile"`
 }
 
 // ChangesAllowed reports whether the UI may change which clusters are read.
@@ -70,6 +83,9 @@ func DefaultConfig() *Config {
 		Clusters: ClustersConfig{
 			InClusterName: "in-cluster",
 		},
+		AggregatedAPI: AggregatedAPIConfig{
+			SecurePort: 8443,
+		},
 		Pricing: PricingConfig{
 			RefreshIntervalMinutes: 60,
 		},
@@ -79,8 +95,10 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Load reads configuration from file and environment
-func Load(path string) (*Config, error) {
+// Load reads configuration from the file, then the environment, then the
+// overrides (such as command-line flags), each taking precedence over the
+// last, and validates the result.
+func Load(path string, overrides ...func(*Config)) (*Config, error) {
 	cfg := DefaultConfig()
 
 	// Load from file if provided
@@ -94,8 +112,11 @@ func Load(path string) (*Config, error) {
 		}
 	}
 
-	// Override with environment variables
+	// Override with environment variables, then the caller's overrides
 	cfg.loadFromEnv()
+	for _, override := range overrides {
+		override(cfg)
+	}
 
 	// Validate
 	if err := cfg.Validate(); err != nil {
@@ -133,6 +154,26 @@ func (c *Config) loadFromEnv() {
 		}
 	}
 
+	if enabled := os.Getenv("KCOGS_AGGREGATED_API"); enabled != "" {
+		if b, err := strconv.ParseBool(enabled); err == nil {
+			c.AggregatedAPI.Enabled = b
+		}
+	}
+
+	if port := os.Getenv("KCOGS_SECURE_PORT"); port != "" {
+		if p, err := strconv.Atoi(port); err == nil {
+			c.AggregatedAPI.SecurePort = p
+		}
+	}
+
+	if file := os.Getenv("KCOGS_TLS_CERT_FILE"); file != "" {
+		c.AggregatedAPI.TLSCertFile = file
+	}
+
+	if file := os.Getenv("KCOGS_TLS_KEY_FILE"); file != "" {
+		c.AggregatedAPI.TLSKeyFile = file
+	}
+
 	if level := os.Getenv("KCOGS_LOG_LEVEL"); level != "" {
 		c.Log.Level = level
 	}
@@ -162,10 +203,33 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("the in-cluster cluster needs a name")
 	}
 
+	if err := c.AggregatedAPI.validate(c.Clusters, c.Server.Port); err != nil {
+		return err
+	}
+
 	validLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 	if !validLevels[c.Log.Level] {
 		return fmt.Errorf("invalid log level: %s", c.Log.Level)
 	}
 
+	return nil
+}
+
+func (a AggregatedAPIConfig) validate(clusters ClustersConfig, httpPort int) error {
+	if !a.Enabled {
+		return nil
+	}
+	if !clusters.InCluster {
+		return fmt.Errorf("the aggregated API reports on the cluster kcogs runs in, so it needs in-cluster mode")
+	}
+	if a.SecurePort < 1 || a.SecurePort > 65535 {
+		return fmt.Errorf("invalid secure port: %d", a.SecurePort)
+	}
+	if a.SecurePort == httpPort {
+		return fmt.Errorf("the secure port and the HTTP port are both %d", httpPort)
+	}
+	if a.TLSCertFile == "" || a.TLSKeyFile == "" {
+		return fmt.Errorf("the aggregated API needs a TLS certificate and key")
+	}
 	return nil
 }

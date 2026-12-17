@@ -233,6 +233,16 @@ func (m *Manager) LoadKubeconfigFile(ctx context.Context, path string) ([]string
 	return connected, errors.Join(errs...)
 }
 
+// InClusterClient is a client for the cluster kcogs runs in, using its pod's
+// service account.
+func InClusterClient() (kubernetes.Interface, error) {
+	restConfig, err := inClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("reading in-cluster config: %w", err)
+	}
+	return kubernetes.NewForConfig(restConfig)
+}
+
 // AddInCluster connects to the cluster kcogs runs in, using its pod's
 // service account. The cluster is added without checking that it answers, so
 // a failure at startup is not permanent; Answers checks it later.

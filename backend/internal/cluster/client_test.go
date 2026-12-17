@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 )
 
@@ -193,4 +194,17 @@ func TestSetKubeconfigContentReplacesConnections(t *testing.T) {
 	require.Empty(t, m.ListClusters())
 	require.Equal(t, "again.yaml", m.GetKubeconfigFilename())
 	require.ErrorContains(t, m.SetKubeconfigContent([]byte("{bad"), "bad.yaml"), "parsing kubeconfig")
+}
+
+func TestInClusterClient(t *testing.T) {
+	server := fakeAPIServer(t, true)
+	fakeInCluster(t, &rest.Config{Host: server.URL}, nil)
+	client, err := InClusterClient()
+	require.NoError(t, err)
+	_, err = client.CoreV1().Namespaces().List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err, "talks to the cluster the config points at")
+
+	fakeInCluster(t, nil, errors.New("KUBERNETES_SERVICE_HOST must be defined"))
+	_, err = InClusterClient()
+	require.ErrorContains(t, err, "reading in-cluster config")
 }

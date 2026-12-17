@@ -117,3 +117,87 @@ func TestOtherSettingsFromEnvironment(t *testing.T) {
 	require.Equal(t, "key", cfg.Pricing.GCPAPIKey)
 	require.Equal(t, 15, cfg.Pricing.RefreshIntervalMinutes)
 }
+
+func TestAggregatedAPIIsOffByDefault(t *testing.T) {
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Equal(t, AggregatedAPIConfig{SecurePort: 8443}, cfg.AggregatedAPI)
+}
+
+func aggregatedEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("KCOGS_IN_CLUSTER", "true")
+	t.Setenv("KCOGS_AGGREGATED_API", "true")
+	t.Setenv("KCOGS_SECURE_PORT", "9443")
+	t.Setenv("KCOGS_TLS_CERT_FILE", "/certs/tls.crt")
+	t.Setenv("KCOGS_TLS_KEY_FILE", "/certs/tls.key")
+}
+
+func TestAggregatedAPIFromEnvironment(t *testing.T) {
+	aggregatedEnv(t)
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Equal(t, AggregatedAPIConfig{Enabled: true, SecurePort: 9443, TLSCertFile: "/certs/tls.crt", TLSKeyFile: "/certs/tls.key"}, cfg.AggregatedAPI)
+}
+
+func TestAggregatedAPIFromFile(t *testing.T) {
+	path := writeConfig(t, `
+clusters:
+  inCluster: true
+aggregatedApi:
+  enabled: true
+  securePort: 10443
+  tlsCertFile: /a.crt
+  tlsKeyFile: /a.key
+`)
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	require.Equal(t, AggregatedAPIConfig{Enabled: true, SecurePort: 10443, TLSCertFile: "/a.crt", TLSKeyFile: "/a.key"}, cfg.AggregatedAPI)
+}
+
+func TestInvalidAggregatedAPIEnvironmentIsIgnored(t *testing.T) {
+	t.Setenv("KCOGS_AGGREGATED_API", "sure")
+	t.Setenv("KCOGS_SECURE_PORT", "https")
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.False(t, cfg.AggregatedAPI.Enabled)
+	require.Equal(t, 8443, cfg.AggregatedAPI.SecurePort)
+}
+
+func TestAggregatedAPIValidation(t *testing.T) {
+	aggregatedEnv(t)
+	cases := map[string]struct {
+		set  map[string]string
+		want string
+	}{
+		"needs in-cluster mode": {map[string]string{"KCOGS_IN_CLUSTER": "false"}, "needs in-cluster mode"},
+		"port in range":         {map[string]string{"KCOGS_SECURE_PORT": "70000"}, "invalid secure port"},
+		"ports differ":          {map[string]string{"KCOGS_SECURE_PORT": "8080"}, "both 8080"},
+		"needs a certificate":   {map[string]string{"KCOGS_TLS_CERT_FILE": ""}, "needs a TLS certificate and key"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range c.set {
+				t.Setenv(k, v)
+			}
+			_, err := Load("")
+			require.ErrorContains(t, err, c.want)
+		})
+	}
+
+	t.Setenv("KCOGS_TLS_KEY_FILE", "")
+	_, err := Load("")
+	require.ErrorContains(t, err, "needs a TLS certificate and key")
+}
+
+func TestOverridesApplyAfterTheEnvironmentAndBeforeValidation(t *testing.T) {
+	aggregatedEnv(t)
+	t.Setenv("KCOGS_IN_CLUSTER", "false")
+	// Invalid as loaded, valid once the flag turns in-cluster mode on
+	cfg, err := Load("", func(c *Config) { c.Clusters.InCluster = true })
+	require.NoError(t, err)
+	require.True(t, cfg.AggregatedAPI.Enabled)
+
+	_, err = Load("", func(c *Config) { c.Clusters.InCluster, c.AggregatedAPI.SecurePort = true, 0 })
+	require.ErrorContains(t, err, "invalid secure port")
+}

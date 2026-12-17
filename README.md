@@ -143,6 +143,7 @@ spec:
       labels: { app.kubernetes.io/name: kcogs }
     spec:
       serviceAccountName: kcogs
+      terminationGracePeriodSeconds: 40   # the shutdown delay plus time for requests in flight
       securityContext:
         runAsNonRoot: true
         seccompProfile: { type: RuntimeDefault }
@@ -152,6 +153,7 @@ spec:
           args: [--in-cluster]
           env:
             - { name: KCOGS_CLUSTER_NAME, value: prod-us-east-1 }
+            - { name: KCOGS_SHUTDOWN_DELAY_SECONDS, value: "5" }   # keep serving through rolling updates
             - name: KCOGS_GCP_API_KEY       # GKE only
               valueFrom: { secretKeyRef: { name: kcogs-gcp, key: apiKey, optional: true } }
           ports:
@@ -189,6 +191,7 @@ To reach it from other pods, add a `ClusterIP` Service in front of port 8080.
 ### How in-cluster mode behaves
 
 - **Probes.** `/healthz` answers while the process is up. `/readyz` waits for two things: the GCP price list to load (only when `KCOGS_GCP_API_KEY` is set, and at most two minutes), and the cluster kcogs runs in to answer. Other connected clusters don't affect readiness.
+- **Shutting down.** Kubernetes can still send a pod requests for a moment after telling it to stop, as in a rolling update. With `KCOGS_SHUTDOWN_DELAY_SECONDS` set, kcogs answers `/readyz` with `shutting down` and keeps serving for that long before closing its port. Keep the pod's `terminationGracePeriodSeconds` above the delay plus 30 seconds for requests in flight.
 - **No cluster changes from the UI.** Kubeconfig uploads and connecting, disconnecting, or removing clusters are off (the API answers `403`), since anyone who can reach the UI could otherwise make kcogs use their credentials. The UI shows the connected clusters read-only. Set `KCOGS_ALLOW_CLUSTER_CHANGES=true` to turn them back on.
 - **No login.** The UI and API have no authentication of their own; anyone who can reach port 8080 can read every cost. Keep the Service `ClusterIP` and use `kubectl port-forward`, or put kcogs behind an authenticating proxy such as oauth2-proxy.
 - **More clusters.** Mount a kubeconfig and set `KCOGS_KUBECONFIG` to its path; its contexts are connected alongside the local cluster. Contexts that need an exec plugin (such as `aws eks get-token`) won't work, since the image has no such tools. Use token or client-certificate credentials. A context that doesn't answer at startup stays disconnected until kcogs restarts.
@@ -207,6 +210,7 @@ Settings come from environment variables, or from a YAML file passed with `--con
 | Variable | Config file key | Description | Default |
 | --- | --- | --- | --- |
 | `KCOGS_PORT` | `server.port` | HTTP port for the UI, API, and probes | `8080` |
+| `KCOGS_SHUTDOWN_DELAY_SECONDS` | `server.shutdownDelaySeconds` | How long to keep serving, reporting not ready, after being told to stop | `0` |
 | `KCOGS_LOG_LEVEL` | `log.level` | `debug`, `info`, `warn`, or `error` | `info` |
 | `KCOGS_PRICING_REFRESH_MINUTES` | `pricing.refreshIntervalMinutes` | How long a looked-up price is kept | `60` |
 | `KCOGS_GCP_API_KEY` | `pricing.gcpApiKey` | API key for GCP prices (Cloud Billing API). Prefer the variable to writing the key in a file. | (none) |
@@ -221,6 +225,7 @@ Example config file:
 # kcogs --config kcogs.yaml
 server:
   port: 8080
+  shutdownDelaySeconds: 5
 log:
   level: info
 pricing:

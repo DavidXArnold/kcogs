@@ -117,3 +117,23 @@ func TestOtherSettingsFromEnvironment(t *testing.T) {
 	require.Equal(t, "key", cfg.Pricing.GCPAPIKey)
 	require.Equal(t, 15, cfg.Pricing.RefreshIntervalMinutes)
 }
+
+func TestShutdownDelay(t *testing.T) {
+	cfg, err := Load("")
+	require.NoError(t, err)
+	require.Zero(t, cfg.Server.ShutdownDelaySeconds, "no delay by default")
+
+	t.Setenv("KCOGS_SHUTDOWN_DELAY_SECONDS", "5")
+	cfg, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, 5, cfg.Server.ShutdownDelaySeconds)
+
+	t.Setenv("KCOGS_SHUTDOWN_DELAY_SECONDS", "soon")
+	cfg, err = Load(writeConfig(t, "server:\n  shutdownDelaySeconds: 3\n"))
+	require.NoError(t, err)
+	require.Equal(t, 3, cfg.Server.ShutdownDelaySeconds, "an invalid variable is ignored")
+
+	t.Setenv("KCOGS_SHUTDOWN_DELAY_SECONDS", "-1")
+	_, err = Load("")
+	require.ErrorContains(t, err, "invalid shutdown delay")
+}

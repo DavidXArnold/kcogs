@@ -23,11 +23,13 @@ type ProbesHandler struct {
 	requiredCluster string
 	// pricesLoaded is closed once prices that load at startup have loaded.
 	pricesLoaded <-chan struct{}
+	// shuttingDown is closed when kcogs has been told to stop.
+	shuttingDown <-chan struct{}
 }
 
 // NewProbesHandler creates a probes handler.
-func NewProbesHandler(clusters ClusterChecker, requiredCluster string, pricesLoaded <-chan struct{}) *ProbesHandler {
-	return &ProbesHandler{clusters: clusters, requiredCluster: requiredCluster, pricesLoaded: pricesLoaded}
+func NewProbesHandler(clusters ClusterChecker, requiredCluster string, pricesLoaded, shuttingDown <-chan struct{}) *ProbesHandler {
+	return &ProbesHandler{clusters: clusters, requiredCluster: requiredCluster, pricesLoaded: pricesLoaded, shuttingDown: shuttingDown}
 }
 
 // Healthz handles GET /healthz: the process is up and serving.
@@ -35,9 +37,17 @@ func (h *ProbesHandler) Healthz(w http.ResponseWriter, _ *http.Request) {
 	writeProbe(w, http.StatusOK, "ok")
 }
 
-// Readyz handles GET /readyz: startup prices have loaded and, in-cluster, the
-// cluster kcogs runs in answers.
+// Readyz handles GET /readyz: kcogs isn't shutting down, startup prices have
+// loaded and, in-cluster, the cluster kcogs runs in answers.
 func (h *ProbesHandler) Readyz(w http.ResponseWriter, r *http.Request) {
+	if h.shuttingDown != nil {
+		select {
+		case <-h.shuttingDown:
+			writeProbe(w, http.StatusServiceUnavailable, "shutting down")
+			return
+		default:
+		}
+	}
 	if h.pricesLoaded != nil {
 		select {
 		case <-h.pricesLoaded:

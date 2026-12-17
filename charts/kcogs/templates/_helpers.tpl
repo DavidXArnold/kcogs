@@ -53,3 +53,14 @@ releases in different namespaces apart, unless it would only repeat the name.
 {{- printf "%s-%s" .Release.Namespace $fullname | trunc 63 | trimSuffix "-" }}
 {{- end }}
 {{- end }}
+
+{{/* The Secret holding the aggregated API's serving certificate. */}}
+{{- define "kcogs.apiTLSSecretName" -}}
+{{- printf "%s-api-tls" (include "kcogs.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* The DNS names kube-apiserver uses to reach the Service. */}}
+{{- define "kcogs.serviceDNSNames" -}}
+{{- $svc := include "kcogs.fullname" . -}}
+{{- list $svc (printf "%s.%s" $svc .Release.Namespace) (printf "%s.%s.svc" $svc .Release.Namespace) (printf "%s.%s.svc.cluster.local" $svc .Release.Namespace) | toJson }}
+{{- end }}

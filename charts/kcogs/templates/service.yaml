@@ -18,3 +18,10 @@ spec:
       port: {{ .Values.service.port }}
       targetPort: http
       protocol: TCP
+    {{- if .Values.aggregatedApi.enabled }}
+    # kube-apiserver forwards cost.kcogs.io requests here
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP
+    {{- end }}

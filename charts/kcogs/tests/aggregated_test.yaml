@@ -1,0 +1,258 @@
+suite: aggregated API
+templates:
+  - apiservice.yaml
+  - certificate.yaml
+  - rbac-aggregated.yaml
+  - deployment.yaml
+  - service.yaml
+release:
+  name: kcogs
+  namespace: kcogs
+set:
+  aggregatedApi.enabled: true
+tests:
+  - it: is off by default
+    set:
+      aggregatedApi.enabled: false
+    asserts:
+      - hasDocuments: { count: 0 }
+        template: apiservice.yaml
+      - hasDocuments: { count: 0 }
+        template: certificate.yaml
+      - hasDocuments: { count: 0 }
+        template: rbac-aggregated.yaml
+      - equal: { path: 'spec.template.spec.containers[0].args', value: [--in-cluster] }
+        template: deployment.yaml
+      - lengthEqual: { path: spec.ports, count: 1 }
+        template: service.yaml
+
+  - it: passes the flags, port, and certificate to kcogs
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: 'spec.template.spec.containers[0].args'
+          value:
+            - --in-cluster
+            - --aggregated-api
+            - --secure-port=8443
+            - --tls-cert-file=/etc/kcogs/tls/tls.crt
+            - --tls-private-key-file=/etc/kcogs/tls/tls.key
+      - contains:
+          path: 'spec.template.spec.containers[0].ports'
+          content: { name: https, containerPort: 8443, protocol: TCP }
+      - equal:
+          path: 'spec.template.spec.containers[0].volumeMounts'
+          value: [{ name: api-tls, mountPath: /etc/kcogs/tls, readOnly: true }]
+      - equal:
+          path: spec.template.spec.volumes
+          value: [{ name: api-tls, secret: { secretName: kcogs-api-tls } }]
+
+  - it: mounts both the certificate and a kubeconfig
+    template: deployment.yaml
+    set:
+      kubeconfig.existingSecret: kcogs-kubeconfig
+    asserts:
+      - lengthEqual: { path: 'spec.template.spec.containers[0].volumeMounts', count: 2 }
+      - lengthEqual: { path: spec.template.spec.volumes, count: 2 }
+
+  - it: takes another secure port
+    template: deployment.yaml
+    set:
+      aggregatedApi.securePort: 9443
+    asserts:
+      - contains: { path: 'spec.template.spec.containers[0].args', content: --secure-port=9443 }
+      - contains:
+          path: 'spec.template.spec.containers[0].ports'
+          content: { name: https, containerPort: 9443, protocol: TCP }
+
+  - it: exposes the secure port on 443 for kube-apiserver
+    template: service.yaml
+    asserts:
+      - contains:
+          path: spec.ports
+          content: { name: https, port: 443, targetPort: https, protocol: TCP }
+
+  - it: registers the API group with a CA it generates
+    template: apiservice.yaml
+    asserts:
+      - hasDocuments: { count: 2 }
+      - isKind: { of: Secret }
+        documentIndex: 0
+      - equal: { path: metadata.name, value: kcogs-api-tls }
+        documentIndex: 0
+      - equal: { path: type, value: kubernetes.io/tls }
+        documentIndex: 0
+      - exists: { path: 'data["ca.crt"]' }
+        documentIndex: 0
+      - exists: { path: 'data["tls.crt"]' }
+        documentIndex: 0
+      - exists: { path: 'data["tls.key"]' }
+        documentIndex: 0
+      - isKind: { of: APIService }
+        documentIndex: 1
+      - equal: { path: metadata.name, value: v1alpha1.cost.kcogs.io }
+        documentIndex: 1
+      - equal:
+          path: spec.service
+          value: { name: kcogs, namespace: kcogs, port: 443 }
+        documentIndex: 1
+      - equal: { path: spec.group, value: cost.kcogs.io }
+        documentIndex: 1
+      - equal: { path: spec.version, value: v1alpha1 }
+        documentIndex: 1
+      - equal: { path: spec.groupPriorityMinimum, value: 1000 }
+        documentIndex: 1
+      - equal: { path: spec.versionPriority, value: 15 }
+        documentIndex: 1
+      - exists: { path: spec.caBundle }
+        documentIndex: 1
+      - notExists: { path: metadata.annotations }
+        documentIndex: 1
+
+  - it: keeps the existing CA and certificate on upgrade
+    template: apiservice.yaml
+    kubernetesProvider:
+      scheme:
+        "v1/Secret":
+          gvr: { version: v1, resource: secrets }
+          namespaced: true
+      objects:
+        - apiVersion: v1
+          kind: Secret
+          metadata: { name: kcogs-api-tls, namespace: kcogs }
+          data:
+            ca.crt: RVhJU1RJTkctQ0E=
+            tls.crt: RVhJU1RJTkctQ0VSVA==
+            tls.key: RVhJU1RJTkctS0VZ
+    asserts:
+      - equal: { path: 'data["ca.crt"]', value: RVhJU1RJTkctQ0E= }
+        documentIndex: 0
+      - equal: { path: 'data["tls.crt"]', value: RVhJU1RJTkctQ0VSVA== }
+        documentIndex: 0
+      - equal: { path: 'data["tls.key"]', value: RVhJU1RJTkctS0VZ }
+        documentIndex: 0
+      - equal: { path: spec.caBundle, value: RVhJU1RJTkctQ0E= }
+        documentIndex: 1
+
+  - it: takes the APIService priorities
+    template: apiservice.yaml
+    set:
+      aggregatedApi: { enabled: true, groupPriorityMinimum: 2000, versionPriority: 20 }
+    asserts:
+      - equal: { path: spec.groupPriorityMinimum, value: 2000 }
+        documentIndex: 1
+      - equal: { path: spec.versionPriority, value: 20 }
+        documentIndex: 1
+
+  - it: lets cert-manager inject the CA instead
+    template: apiservice.yaml
+    set:
+      aggregatedApi.certManager.enabled: true
+    asserts:
+      - hasDocuments: { count: 1 }
+      - isKind: { of: APIService }
+      - equal: { path: 'metadata.annotations["cert-manager.io/inject-ca-from"]', value: kcogs/kcogs-api-tls }
+      - notExists: { path: spec.caBundle }
+
+  - it: has cert-manager issue the certificate from a self-signed Issuer
+    template: certificate.yaml
+    set:
+      aggregatedApi.certManager.enabled: true
+    asserts:
+      - hasDocuments: { count: 2 }
+      - isKind: { of: Issuer }
+        documentIndex: 0
+      - equal: { path: spec, value: { selfSigned: {} } }
+        documentIndex: 0
+      - isKind: { of: Certificate }
+        documentIndex: 1
+      - equal: { path: metadata.name, value: kcogs-api-tls }
+        documentIndex: 1
+      - equal: { path: spec.secretName, value: kcogs-api-tls }
+        documentIndex: 1
+      - equal:
+          path: spec.dnsNames
+          value: [kcogs, kcogs.kcogs, kcogs.kcogs.svc, kcogs.kcogs.svc.cluster.local]
+        documentIndex: 1
+      - equal: { path: spec.issuerRef, value: { name: kcogs-selfsigned, kind: Issuer } }
+        documentIndex: 1
+
+  - it: has cert-manager use an existing issuer
+    template: certificate.yaml
+    set:
+      aggregatedApi.certManager: { enabled: true, issuerRef: { name: corp-ca, kind: ClusterIssuer } }
+    asserts:
+      - hasDocuments: { count: 1 }
+      - equal: { path: spec.issuerRef, value: { name: corp-ca, kind: ClusterIssuer } }
+
+  - it: needs no cert-manager objects without cert-manager
+    template: certificate.yaml
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: lets kcogs delegate authentication and authorization
+    template: rbac-aggregated.yaml
+    asserts:
+      - hasDocuments: { count: 3 }
+      - isKind: { of: ClusterRoleBinding }
+        documentIndex: 0
+      - equal: { path: metadata.name, value: kcogs-auth-delegator }
+        documentIndex: 0
+      - equal: { path: roleRef, value: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:auth-delegator" } }
+        documentIndex: 0
+      - equal: { path: subjects, value: [{ kind: ServiceAccount, name: kcogs, namespace: kcogs }] }
+        documentIndex: 0
+      - isKind: { of: RoleBinding }
+        documentIndex: 1
+      - equal: { path: metadata.namespace, value: kube-system }
+        documentIndex: 1
+      - equal: { path: roleRef, value: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: extension-apiserver-authentication-reader } }
+        documentIndex: 1
+      - equal: { path: subjects, value: [{ kind: ServiceAccount, name: kcogs, namespace: kcogs }] }
+        documentIndex: 1
+
+  - it: adds read access to the built-in view role
+    template: rbac-aggregated.yaml
+    documentSelector: { path: kind, value: ClusterRole }
+    asserts:
+      - equal: { path: metadata.name, value: kcogs-viewer }
+      - equal: { path: 'metadata.labels["rbac.authorization.k8s.io/aggregate-to-view"]', value: "true" }
+      - equal:
+          path: rules
+          value: [{ apiGroups: [cost.kcogs.io], resources: [clustercosts, namespacecosts, workloadcosts, nodecosts], verbs: [get, list] }]
+
+  - it: can keep the viewer role out of view
+    template: rbac-aggregated.yaml
+    documentSelector: { path: kind, value: ClusterRole }
+    set:
+      aggregatedApi.viewerRole.aggregateToView: false
+    asserts:
+      - notExists: { path: 'metadata.labels["rbac.authorization.k8s.io/aggregate-to-view"]' }
+
+  - it: can leave the viewer role out
+    template: rbac-aggregated.yaml
+    set:
+      aggregatedApi.viewerRole.create: false
+    asserts:
+      - hasDocuments: { count: 2 }
+
+  - it: leaves the delegation bindings to you when rbac.create is off
+    template: rbac-aggregated.yaml
+    set:
+      rbac.create: false
+      aggregatedApi.viewerRole.create: false
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: names the bindings after the namespace in other namespaces
+    template: rbac-aggregated.yaml
+    release:
+      name: costs
+      namespace: monitoring
+    asserts:
+      - equal: { path: metadata.name, value: monitoring-costs-kcogs-auth-delegator }
+        documentIndex: 0
+      - equal: { path: 'subjects[0].namespace', value: monitoring }
+        documentIndex: 1
+      - equal: { path: metadata.name, value: monitoring-costs-kcogs-viewer }
+        documentIndex: 2

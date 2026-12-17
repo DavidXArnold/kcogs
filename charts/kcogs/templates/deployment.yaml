@@ -35,7 +35,14 @@ spec:
         - name: kcogs
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [--in-cluster]
+          args:
+            - --in-cluster
+            {{- if .Values.aggregatedApi.enabled }}
+            - --aggregated-api
+            - --secure-port={{ .Values.aggregatedApi.securePort }}
+            - --tls-cert-file=/etc/kcogs/tls/tls.crt
+            - --tls-private-key-file=/etc/kcogs/tls/tls.key
+            {{- end }}
           env:
             - name: KCOGS_PORT
               value: "8080"
@@ -67,6 +74,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if .Values.aggregatedApi.enabled }}
+            - name: https
+              containerPort: {{ .Values.aggregatedApi.securePort }}
+              protocol: TCP
+            {{- end }}
           {{- with .Values.readinessProbe }}
           readinessProbe:
             {{- toYaml . | nindent 12 }}
@@ -83,17 +95,31 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if .Values.kubeconfig.existingSecret }}
+          {{- if or .Values.kubeconfig.existingSecret .Values.aggregatedApi.enabled }}
           volumeMounts:
+            {{- if .Values.kubeconfig.existingSecret }}
             - name: kubeconfig
               mountPath: /etc/kcogs/kubeconfig
               readOnly: true
+            {{- end }}
+            {{- if .Values.aggregatedApi.enabled }}
+            - name: api-tls
+              mountPath: /etc/kcogs/tls
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if .Values.kubeconfig.existingSecret }}
+      {{- if or .Values.kubeconfig.existingSecret .Values.aggregatedApi.enabled }}
       volumes:
+        {{- if .Values.kubeconfig.existingSecret }}
         - name: kubeconfig
           secret:
             secretName: {{ .Values.kubeconfig.existingSecret }}
+        {{- end }}
+        {{- if .Values.aggregatedApi.enabled }}
+        - name: api-tls
+          secret:
+            secretName: {{ include "kcogs.apiTLSSecretName" . }}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

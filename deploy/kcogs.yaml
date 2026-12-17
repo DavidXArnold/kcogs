@@ -125,7 +125,8 @@ spec:
         - name: kcogs
           image: "ghcr.io/johnjeffers/kcogs:0.1.0"
           imagePullPolicy: IfNotPresent
-          args: [--in-cluster]
+          args:
+            - --in-cluster
           env:
             - name: KCOGS_PORT
               value: "8080"

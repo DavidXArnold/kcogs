@@ -89,6 +89,34 @@ httpRoute:
   hostnames: []
   #  - kcogs.example.com
 
+# Serve cost.kcogs.io/v1alpha1 as a Kubernetes aggregated API, so
+# `kubectl get namespacecosts -A` works with the cluster's own login and RBAC.
+# Installing it needs cluster-admin: it registers an APIService, binds
+# system:auth-delegator, and binds a Role in kube-system. One install per cluster.
+aggregatedApi:
+  enabled: false
+  securePort: 8443
+  # The APIService's priority among API groups. The defaults are fine.
+  groupPriorityMinimum: 1000
+  versionPriority: 15
+  # TLS between kube-apiserver and kcogs. Without cert-manager the chart makes
+  # its own CA and keeps it across upgrades.
+  certManager:
+    enabled: false
+    # An Issuer or ClusterIssuer to sign with. Empty: the chart creates a
+    # self-signed Issuer.
+    issuerRef: {}
+    #  name: my-ca-issuer
+    #  kind: ClusterIssuer
+  # Certificate lifetime when the chart makes its own CA.
+  certValidityDays: 3650
+  # A ClusterRole granting get and list on cost.kcogs.io.
+  viewerRole:
+    create: true
+    # Add it to the built-in view role (and so edit and admin): anyone who can
+    # view a namespace can see its costs.
+    aggregateToView: true
+
 resources:
   requests:
     cpu: 50m

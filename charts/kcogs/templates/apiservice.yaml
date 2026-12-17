@@ -1,0 +1,55 @@
+{{- if .Values.aggregatedApi.enabled }}
+{{- $fullname := include "kcogs.fullname" . }}
+{{- $secretName := include "kcogs.apiTLSSecretName" . }}
+{{- $caBundle := "" }}
+{{- if not .Values.aggregatedApi.certManager.enabled }}
+{{- /* Keep the CA across upgrades, so the APIService's caBundle doesn't change */}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- $tls := dict }}
+{{- if and $existing (index $existing.data "ca.crt") }}
+{{- $tls = dict "ca" (index $existing.data "ca.crt" | b64dec) "crt" (index $existing.data "tls.crt" | b64dec) "key" (index $existing.data "tls.key" | b64dec) }}
+{{- else }}
+{{- $days := int .Values.aggregatedApi.certValidityDays }}
+{{- $ca := genCA (printf "%s-ca" $fullname) $days }}
+{{- $cert := genSignedCert (printf "%s.%s.svc" $fullname .Release.Namespace) nil (include "kcogs.serviceDNSNames" . | fromJsonArray) $days $ca }}
+{{- $tls = dict "ca" $ca.Cert "crt" $cert.Cert "key" $cert.Key }}
+{{- end }}
+{{- $caBundle = $tls.ca | b64enc }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $tls.ca | b64enc }}
+  tls.crt: {{ $tls.crt | b64enc }}
+  tls.key: {{ $tls.key | b64enc }}
+---
+{{- end }}
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  # One per cluster: the name is fixed by the API group and version
+  name: v1alpha1.cost.kcogs.io
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+  {{- if .Values.aggregatedApi.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ $secretName }}
+  {{- end }}
+spec:
+  group: cost.kcogs.io
+  version: v1alpha1
+  groupPriorityMinimum: {{ .Values.aggregatedApi.groupPriorityMinimum }}
+  versionPriority: {{ .Values.aggregatedApi.versionPriority }}
+  service:
+    name: {{ $fullname }}
+    namespace: {{ .Release.Namespace }}
+    port: 443
+  {{- if $caBundle }}
+  caBundle: {{ $caBundle }}
+  {{- end }}
+{{- end }}

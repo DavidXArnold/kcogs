@@ -24,3 +24,22 @@ tests:
       - matchRegexRaw: { pattern: "HTTPRoute hostnames: kcogs.example.com" }
       - matchRegexRaw: { pattern: "authenticating proxy" }
       - notMatchRegexRaw: { pattern: "GKE nodes stay unpriced" }
+
+  - it: shows kubectl examples when the aggregated API is on
+    set:
+      aggregatedApi.enabled: true
+    asserts:
+      - matchRegexRaw: { pattern: "kubectl wait --for=condition=Available apiservice/v1alpha1.cost.kcogs.io" }
+      - matchRegexRaw: { pattern: "kubectl get namespacecosts -A" }
+      - matchRegexRaw: { pattern: "Anyone who can view a namespace can see its costs" }
+
+  - it: doesn't claim viewers can see costs when the viewer role isn't aggregated
+    set:
+      aggregatedApi: { enabled: true, viewerRole: { create: true, aggregateToView: false } }
+    asserts:
+      - matchRegexRaw: { pattern: "kubectl get clustercosts" }
+      - notMatchRegexRaw: { pattern: "Anyone who can view" }
+
+  - it: leaves kubectl out when the aggregated API is off
+    asserts:
+      - notMatchRegexRaw: { pattern: "kubectl get clustercosts" }

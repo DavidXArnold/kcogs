@@ -8,6 +8,20 @@ Open the UI:
 Query the API (while port-forwarding):
 
   curl -s localhost:8080/api/v1/costs/namespaces | jq '.namespaces[] | {namespace, totalCost}'
+{{- if .Values.aggregatedApi.enabled }}
+
+Query costs with kubectl, with the cluster's own login and RBAC, once the
+APIService is available:
+
+  kubectl wait --for=condition=Available apiservice/v1alpha1.cost.kcogs.io
+  kubectl get clustercosts
+  kubectl get namespacecosts -A
+  kubectl get workloadcosts -n <namespace>
+{{- if and .Values.aggregatedApi.viewerRole.create .Values.aggregatedApi.viewerRole.aggregateToView }}
+
+Anyone who can view a namespace can see its costs.
+{{- end }}
+{{- end }}
 {{- if .Values.ingress.enabled }}
 
 Ingress hosts: {{ range .Values.ingress.hosts }}{{ .host }} {{ end }}

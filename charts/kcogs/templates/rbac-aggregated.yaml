@@ -1,0 +1,51 @@
+{{- if and .Values.aggregatedApi.enabled .Values.rbac.create }}
+# Let kcogs ask kube-apiserver who a caller is (TokenReview) and what they may
+# do (SubjectAccessReview)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "kcogs.clusterRoleName" . }}-auth-delegator
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kcogs.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Let kcogs read the CAs and headers of the front proxy that forwards requests
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "kcogs.clusterRoleName" . }}-auth-reader
+  namespace: kube-system
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kcogs.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if and .Values.aggregatedApi.enabled .Values.aggregatedApi.viewerRole.create }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kcogs.clusterRoleName" . }}-viewer
+  labels:
+    {{- include "kcogs.labels" . | nindent 4 }}
+    {{- if .Values.aggregatedApi.viewerRole.aggregateToView }}
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+    {{- end }}
+rules:
+  - apiGroups: [cost.kcogs.io]
+    resources: [clustercosts, namespacecosts, workloadcosts, nodecosts]
+    verbs: [get, list]
+{{- end }}

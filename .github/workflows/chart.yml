@@ -55,3 +55,29 @@ jobs:
       - run: >
           ct install --config .github/ct.yaml --all
           --helm-extra-set-args "--set=image.repository=kcogs --set=image.tag=ci --set=image.pullPolicy=Never"
+
+  e2e:
+    name: e2e (${{ matrix.tls }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tls: [chart-ca, cert-manager]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+      - name: Build the image and load it into kind
+        run: |
+          docker build -t kcogs:ci .
+          kind load docker-image kcogs:ci --name chart-testing
+      - name: Install cert-manager
+        if: matrix.tls == 'cert-manager'
+        run: |
+          helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+            --namespace cert-manager --create-namespace --set crds.enabled=true --wait --timeout 5m
+      # Installs the chart with the aggregated API and checks kubectl, RBAC,
+      # upgrade, and uninstall against it
+      - run: >
+          test/e2e/aggregated-api.sh kcogs ci --set image.pullPolicy=Never
+          ${{ matrix.tls == 'cert-manager' && '--set aggregatedApi.certManager.enabled=true' || '' }}

@@ -169,3 +169,38 @@ func TestRunReportsAnAggregatedAPIShutdownError(t *testing.T) {
 	cancel()
 	require.ErrorContains(t, <-result, "timed out")
 }
+
+func TestRunKeepsTheAggregatedAPIServingThroughTheShutdownDelay(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("KCOGS_CLUSTER_NAME", "prod")
+	t.Setenv("KCOGS_SHUTDOWN_DELAY_SECONDS", "1")
+	cluster := costapitest.NewCluster(t)
+	cluster.SetAllow(func(authorizationv1.SubjectAccessReviewSpec) bool { return true })
+	fakeInClusterClient(t, cluster.Client, nil)
+	args, ca, securePort := aggregatedArgs(t)
+	_, cancel, result, _ := startRun(t, args...)
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: ca.Pool()}}, Timeout: 5 * time.Second}
+	get := func() (int, error) {
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/apis/cost.kcogs.io/v1alpha1/clustercosts", securePort), nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer alice-token")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+
+	cancel()
+	// kube-apiserver may still send requests while the pod is being replaced
+	time.Sleep(200 * time.Millisecond)
+	code, err := get()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code, "still answering during the delay")
+
+	require.NoError(t, <-result)
+	_, err = get()
+	require.Error(t, err, "closed after the delay")
+}

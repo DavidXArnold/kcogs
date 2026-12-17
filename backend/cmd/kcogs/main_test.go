@@ -29,6 +29,7 @@ func cleanEnv(t *testing.T) {
 		"KCOGS_PORT", "KCOGS_LOG_LEVEL", "KCOGS_GCP_API_KEY", "KCOGS_PRICING_REFRESH_MINUTES",
 		"KCOGS_IN_CLUSTER", "KCOGS_CLUSTER_NAME", "KCOGS_KUBECONFIG", "KCOGS_ALLOW_CLUSTER_CHANGES",
 		"KCOGS_AGGREGATED_API", "KCOGS_SECURE_PORT", "KCOGS_TLS_CERT_FILE", "KCOGS_TLS_KEY_FILE",
+		"KCOGS_SHUTDOWN_DELAY_SECONDS",
 		"KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT",
 	} {
 		t.Setenv(name, "")
@@ -216,4 +217,32 @@ contexts:
 	require.Contains(t, logs.String(), "connected kubeconfig contexts")
 	require.Contains(t, logs.String(), "some kubeconfig contexts did not connect")
 	require.Contains(t, logs.String(), "context down")
+}
+
+func TestRunKeepsServingThroughTheShutdownDelay(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("KCOGS_SHUTDOWN_DELAY_SECONDS", "1")
+	base, cancel, result, logs := startRun(t)
+
+	stopped := time.Now()
+	cancel()
+	// Not ready at once, so Kubernetes stops sending new requests...
+	require.Eventually(t, func() bool {
+		code, body := get(t, base+"/readyz")
+		return code == http.StatusServiceUnavailable && body == "shutting down\n"
+	}, 500*time.Millisecond, 10*time.Millisecond)
+	// ...while requests already on their way are still answered
+	code, _ := get(t, base+"/api/v1/config")
+	require.Equal(t, http.StatusOK, code)
+
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, time.Since(stopped), time.Second, "waited out the delay")
+	case <-time.After(10 * time.Second):
+		t.Fatal("run didn't stop after the delay")
+	}
+	require.Contains(t, logs.String(), `"msg":"shutting down after a delay"`)
+	_, err := http.Get(base + "/healthz")
+	require.Error(t, err, "the port is closed afterwards")
 }

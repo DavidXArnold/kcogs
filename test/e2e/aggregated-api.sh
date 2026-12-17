@@ -76,7 +76,29 @@ expect "a user with no grants reads nothing" 'Forbidden' kubectl get namespaceco
 
 echo "Upgrade and uninstall"
 ca_before=$(kubectl get apiservice v1alpha1.cost.kcogs.io -o jsonpath='{.spec.caBundle}')
+# Query the API throughout the upgrade: the pod being replaced must keep
+# answering until the new one takes over
+probe_log=$(mktemp)
+(
+  while [[ ! -e "$probe_log.stop" ]]; do
+    kubectl get clustercosts --no-headers >/dev/null 2>>"$probe_log" && echo ok >>"$probe_log.ok"
+    sleep 0.2
+  done
+) &
+prober=$!
 helm upgrade "$release" "$(dirname "$0")/../../charts/kcogs" -n "$ns" --reuse-values --set config.logLevel=debug --wait --timeout 3m >/dev/null
+# The old pod drains for config.shutdownDelaySeconds after the new one is ready
+sleep 8
+touch "$probe_log.stop"
+wait "$prober"
+answered=$(wc -l <"$probe_log.ok" 2>/dev/null | tr -d ' ')
+if [[ -s "$probe_log" ]]; then
+  fail "the API answers throughout the upgrade ($answered answered, these failed:)"
+  sed 's/^/       /' "$probe_log" | sort | uniq -c | head -5
+else
+  pass "the API answers throughout the upgrade ($answered requests)"
+fi
+rm -f "$probe_log" "$probe_log.stop" "$probe_log.ok"
 ca_after=$(kubectl get apiservice v1alpha1.cost.kcogs.io -o jsonpath='{.spec.caBundle}')
 if [[ -n "$ca_before" && "$ca_before" == "$ca_after" ]]; then pass "the CA survives an upgrade"; else fail "the CA survives an upgrade"; fi
 kubectl wait --for=condition=Available apiservice/v1alpha1.cost.kcogs.io --timeout=120s >/dev/null

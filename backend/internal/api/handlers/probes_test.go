@@ -28,13 +28,13 @@ func probe(t *testing.T, handler http.HandlerFunc) int {
 }
 
 func TestHealthzIsAlwaysOK(t *testing.T) {
-	h := NewProbesHandler(fakeClusters{}, "in-cluster", make(chan struct{}))
+	h := NewProbesHandler(fakeClusters{}, "in-cluster", make(chan struct{}), nil)
 	require.Equal(t, http.StatusOK, probe(t, h.Healthz))
 }
 
 func TestReadyzWaitsForPrices(t *testing.T) {
 	loaded := make(chan struct{})
-	h := NewProbesHandler(fakeClusters{}, "", loaded)
+	h := NewProbesHandler(fakeClusters{}, "", loaded, nil)
 	require.Equal(t, http.StatusServiceUnavailable, probe(t, h.Readyz))
 	close(loaded)
 	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
@@ -44,7 +44,7 @@ func TestReadyzWaitsForTheRequiredCluster(t *testing.T) {
 	loaded := make(chan struct{})
 	close(loaded)
 	clusters := fakeClusters{"in-cluster": errors.New("connection refused"), "remote": nil}
-	h := NewProbesHandler(clusters, "in-cluster", loaded)
+	h := NewProbesHandler(clusters, "in-cluster", loaded, nil)
 	require.Equal(t, http.StatusServiceUnavailable, probe(t, h.Readyz))
 	clusters["in-cluster"] = nil
 	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
@@ -53,7 +53,7 @@ func TestReadyzWaitsForTheRequiredCluster(t *testing.T) {
 func TestReadyzIgnoresClustersWhenNoneIsRequired(t *testing.T) {
 	loaded := make(chan struct{})
 	close(loaded)
-	h := NewProbesHandler(fakeClusters{"remote": errors.New("down")}, "", loaded)
+	h := NewProbesHandler(fakeClusters{"remote": errors.New("down")}, "", loaded, nil)
 	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
 }
 
@@ -82,4 +82,18 @@ func TestRefusedClusterChangesSayHowToAllowThem(t *testing.T) {
 	RequireClusterChanges(false)(http.NotFoundHandler()).ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/clusters/prod", nil))
 	require.Equal(t, http.StatusForbidden, rec.Code)
 	require.Contains(t, rec.Body.String(), "KCOGS_ALLOW_CLUSTER_CHANGES=true")
+}
+
+func TestReadyzFailsWhileShuttingDown(t *testing.T) {
+	loaded, shuttingDown := make(chan struct{}), make(chan struct{})
+	close(loaded)
+	h := NewProbesHandler(fakeClusters{"in-cluster": nil}, "in-cluster", loaded, shuttingDown)
+	require.Equal(t, http.StatusOK, probe(t, h.Readyz))
+
+	close(shuttingDown)
+	rec := httptest.NewRecorder()
+	h.Readyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, "shutting down\n", rec.Body.String())
+	require.Equal(t, http.StatusOK, probe(t, h.Healthz), "still alive while draining")
 }

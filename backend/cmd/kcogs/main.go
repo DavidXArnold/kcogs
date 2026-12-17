@@ -106,12 +106,17 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 	}
 
 	dataProvider := store.NewClusterDataProvider(clusterManager, pricingService)
+	shuttingDown := make(chan struct{})
+	// serving lasts past ctx, through the shutdown delay
+	serving, stopServing := context.WithCancel(context.Background())
+	defer stopServing()
 	server := api.NewServer(cfg, calculator, dataProvider, clusterManager, api.RouterOptions{
 		Version:             version,
 		InCluster:           cfg.Clusters.InCluster,
 		AllowClusterChanges: cfg.Clusters.ChangesAllowed(),
 		RequiredCluster:     requiredCluster(cfg.Clusters),
 		PricesLoaded:        pricingService.Preloaded(),
+		ShuttingDown:        shuttingDown,
 	}, logger)
 
 	// The aggregated API starts first: if it can't, kcogs exits rather than
@@ -119,7 +124,7 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 	aggregatedErr := make(chan error, 1)
 	if cfg.AggregatedAPI.Enabled {
 		source := costapi.NewSource(dataProvider, calculator, cfg.Clusters.InClusterName)
-		serve, err := startAggregated(ctx, cfg.AggregatedAPI, source, cfg.Clusters.InClusterName)
+		serve, err := startAggregated(serving, cfg.AggregatedAPI, source, cfg.Clusters.InClusterName)
 		if err != nil {
 			return err
 		}
@@ -145,13 +150,22 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 	case <-ctx.Done():
 	}
 
+	// Report not ready and keep serving for the delay, so requests Kubernetes
+	// still routes here finish before the port closes
+	close(shuttingDown)
+	if delay := time.Duration(cfg.Server.ShutdownDelaySeconds) * time.Second; delay > 0 {
+		logger.Info("shutting down after a delay", "delay", delay.String())
+		time.Sleep(delay)
+	}
+	stopServing()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutting down: %w", err)
 	}
 	if cfg.AggregatedAPI.Enabled {
-		// The aggregated API shuts down when ctx is done; wait for it
+		// The aggregated API shuts down once serving stops; wait for it
 		if err := <-aggregatedErr; err != nil {
 			return err
 		}

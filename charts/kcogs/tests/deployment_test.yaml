@@ -19,6 +19,7 @@ tests:
             - { name: KCOGS_LOG_LEVEL, value: info }
             - { name: KCOGS_PRICING_REFRESH_MINUTES, value: "60" }
             - { name: KCOGS_ALLOW_CLUSTER_CHANGES, value: "false" }
+            - { name: KCOGS_SHUTDOWN_DELAY_SECONDS, value: "5" }
 
   - it: defaults the image tag to the app version
     asserts:
@@ -96,8 +97,8 @@ tests:
     set:
       extraEnv: [{ name: HTTPS_PROXY, value: "http://proxy:3128" }]
     asserts:
-      - lengthEqual: { path: 'spec.template.spec.containers[0].env', count: 5 }
-      - equal: { path: 'spec.template.spec.containers[0].env[4]', value: { name: HTTPS_PROXY, value: "http://proxy:3128" } }
+      - lengthEqual: { path: 'spec.template.spec.containers[0].env', count: 6 }
+      - equal: { path: 'spec.template.spec.containers[0].env[5]', value: { name: HTTPS_PROXY, value: "http://proxy:3128" } }
 
   - it: takes another image, pull policy, and pull secret
     set:
@@ -138,3 +139,16 @@ tests:
       - notExists: { path: 'spec.template.spec.containers[0].resources' }
       - notExists: { path: 'spec.template.spec.containers[0].securityContext' }
       - notExists: { path: spec.template.spec.securityContext }
+
+  - it: keeps serving through rolling updates
+    asserts:
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_SHUTDOWN_DELAY_SECONDS, value: "5" } }
+      - equal: { path: spec.template.spec.terminationGracePeriodSeconds, value: 40 }
+
+  - it: takes another shutdown delay and grace period
+    set:
+      config.shutdownDelaySeconds: 15
+      terminationGracePeriodSeconds: 60
+    asserts:
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: KCOGS_SHUTDOWN_DELAY_SECONDS, value: "15" } }
+      - equal: { path: spec.template.spec.terminationGracePeriodSeconds, value: 60 }

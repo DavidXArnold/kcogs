@@ -155,6 +155,7 @@ Other pods can reach it at `http://kcogs.kcogs.svc` (port 80).
 ### How in-cluster mode behaves
 
 - **Probes.** `/healthz` answers while the process is up. `/readyz` waits for two things: the GCP price list to load (only when a GCP API key is set, and at most two minutes), and the cluster kcogs runs in to answer. Other connected clusters don't affect readiness.
+- **Rolling updates.** Kubernetes can still send a pod requests for a moment after telling it to stop. kcogs keeps serving for `config.shutdownDelaySeconds` (5 by default in the chart), answering `/readyz` with `shutting down`, before it closes its port. `terminationGracePeriodSeconds` (40) leaves room for that plus 30 seconds for requests in flight; raise it if you raise the delay.
 - **No cluster changes from the UI.** Kubeconfig uploads and connecting, disconnecting, or removing clusters are off (the API answers `403`), since anyone who can reach the UI could otherwise make kcogs use their credentials. The UI shows the connected clusters read-only. Set `config.allowClusterChanges=true` (`KCOGS_ALLOW_CLUSTER_CHANGES=true`) to turn them back on.
 - **No login.** The UI and the `/api/v1` API have no authentication of their own; anyone who can reach the Service's HTTP port can read every cost. (The [kubectl API](#query-costs-with-kubectl) is different: kube-apiserver checks who is asking.) Keep it `ClusterIP` and use `kubectl port-forward`, or put kcogs behind an authenticating proxy such as oauth2-proxy before enabling the Ingress or HTTPRoute.
 - **More clusters.** Put a kubeconfig in a Secret and set `kubeconfig.existingSecret` (the chart mounts it and sets `KCOGS_KUBECONFIG`); its contexts are connected alongside the local cluster. Contexts that need an exec plugin (such as `aws eks get-token`) won't work, since the image has no such tools. Use token or client-certificate credentials. A context that doesn't answer at startup stays disconnected until kcogs restarts.
@@ -261,6 +262,7 @@ Settings come from environment variables, or from a YAML file passed with `--con
 | Variable | Config file key | Helm value | Description | Default |
 | --- | --- | --- | --- | --- |
 | `KCOGS_PORT` | `server.port` | (container port fixed at 8080; set `service.port` for the Service) | HTTP port for the UI, API, and probes | `8080` |
+| `KCOGS_SHUTDOWN_DELAY_SECONDS` | `server.shutdownDelaySeconds` | `config.shutdownDelaySeconds` | How long to keep serving, reporting not ready, after being told to stop | `0` (`5` in the chart) |
 | `KCOGS_LOG_LEVEL` | `log.level` | `config.logLevel` | `debug`, `info`, `warn`, or `error` | `info` |
 | `KCOGS_PRICING_REFRESH_MINUTES` | `pricing.refreshIntervalMinutes` | `config.pricingRefreshMinutes` | How long a looked-up price is kept | `60` |
 | `KCOGS_GCP_API_KEY` | `pricing.gcpApiKey` | `gcp.apiKey.existingSecret` | API key for GCP prices (Cloud Billing API). Prefer the variable to writing the key in a file. | (none) |
@@ -278,6 +280,7 @@ Example config file:
 # kcogs --config kcogs.yaml
 server:
   port: 8080
+  shutdownDelaySeconds: 5
 log:
   level: info
 pricing:

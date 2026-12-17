@@ -36,6 +36,10 @@ config:
   logLevel: info
   # How long a looked-up price is kept.
   pricingRefreshMinutes: 60
+  # Seconds to keep serving, reporting not ready, after the pod is told to
+  # stop, so requests Kubernetes still routes to it during a rolling update
+  # don't fail. Keep terminationGracePeriodSeconds above this plus 30.
+  shutdownDelaySeconds: 5
   # Let the UI upload kubeconfigs and connect, disconnect, or remove clusters.
   # Off by default: anyone who can reach the UI could otherwise make kcogs use
   # their credentials.
@@ -124,6 +128,9 @@ resources:
     memory: 256Mi
   limits:
     memory: 512Mi
+
+# The shutdown delay plus 30 seconds for requests in flight, with some room.
+terminationGracePeriodSeconds: 40
 
 podAnnotations: {}
 podLabels: {}

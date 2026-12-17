@@ -57,6 +57,11 @@ func (c ClustersConfig) ChangesAllowed() bool {
 // ServerConfig holds HTTP server settings
 type ServerConfig struct {
 	Port int `yaml:"port"`
+	// ShutdownDelaySeconds is how long kcogs keeps serving after it is told
+	// to stop, reporting not ready, before it closes its ports. Kubernetes
+	// can still send a pod requests for a moment after stopping it; the
+	// delay lets those finish.
+	ShutdownDelaySeconds int `yaml:"shutdownDelaySeconds"`
 }
 
 // PricingConfig holds cloud pricing settings. AWS uses the SDK's default
@@ -174,6 +179,12 @@ func (c *Config) loadFromEnv() {
 		c.AggregatedAPI.TLSKeyFile = file
 	}
 
+	if delay := os.Getenv("KCOGS_SHUTDOWN_DELAY_SECONDS"); delay != "" {
+		if d, err := strconv.Atoi(delay); err == nil {
+			c.Server.ShutdownDelaySeconds = d
+		}
+	}
+
 	if level := os.Getenv("KCOGS_LOG_LEVEL"); level != "" {
 		c.Log.Level = level
 	}
@@ -193,6 +204,10 @@ func (c *Config) loadFromEnv() {
 func (c *Config) Validate() error {
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("invalid port: %d", c.Server.Port)
+	}
+
+	if c.Server.ShutdownDelaySeconds < 0 {
+		return fmt.Errorf("invalid shutdown delay: %d seconds", c.Server.ShutdownDelaySeconds)
 	}
 
 	if c.Pricing.RefreshIntervalMinutes < 1 {
